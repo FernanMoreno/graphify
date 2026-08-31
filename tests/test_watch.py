@@ -15,6 +15,7 @@ from graphify.watch import (
     _check_shrink,
     _batch_triggers_rebuild,
     _batch_needs_llm_flag,
+    _GRAPHIFY_OUT,
 )
 
 
@@ -1265,6 +1266,66 @@ def test_watch_handler_honors_graphifyignore(tmp_path, monkeypatch):
     while time.monotonic() < deadline and not rebuild_calls:
         time.sleep(0.1)
     assert rebuild_calls, "non-ignored .py write should have triggered _rebuild_code"
+
+
+@pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")
+def test_watch_ui_flag_starts_serve_ui_with_out_dir_and_port(tmp_path, monkeypatch):
+    """specs/2026-08-31-watch-ui-live-reload: ui=True must call serve_ui
+    once, before the polling loop, with graphify-out/ as out_dir and the
+    caller's port/open_browser passed through unchanged."""
+    import threading
+    from graphify import watch as watch_mod
+
+    calls = []
+
+    class _FakeHttpd:
+        def shutdown(self):
+            pass
+
+    def _fake_serve_ui(out_dir, *, host="127.0.0.1", port=8000, open_browser=True):
+        calls.append({"out_dir": out_dir, "port": port, "open_browser": open_browser})
+        return _FakeHttpd()
+
+    monkeypatch.setattr(watch_mod, "serve_ui", _fake_serve_ui)
+
+    t = threading.Thread(
+        target=watch_mod.watch,
+        args=(tmp_path,),
+        kwargs={"debounce": 0.2, "ui": True, "ui_port": 9999, "ui_open": False},
+        daemon=True,
+    )
+    t.start()
+    time.sleep(0.5)  # let observer.start() + serve_ui() settle, same pattern as the sibling test above
+
+    assert len(calls) == 1
+    assert calls[0]["out_dir"] == tmp_path / _GRAPHIFY_OUT
+    assert calls[0]["port"] == 9999
+    assert calls[0]["open_browser"] is False
+
+
+@pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")
+def test_watch_without_ui_flag_never_calls_serve_ui(tmp_path, monkeypatch):
+    """ui defaults to False — existing --watch (no --ui) behavior must be
+    unchanged (spec: Global Constraints)."""
+    import threading
+    from graphify import watch as watch_mod
+
+    calls = []
+    monkeypatch.setattr(
+        watch_mod, "serve_ui",
+        lambda *a, **kw: calls.append((a, kw)),
+    )
+
+    t = threading.Thread(
+        target=watch_mod.watch,
+        args=(tmp_path,),
+        kwargs={"debounce": 0.2},
+        daemon=True,
+    )
+    t.start()
+    time.sleep(0.5)
+
+    assert calls == []
 
 
 @pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")

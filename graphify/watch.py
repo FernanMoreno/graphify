@@ -274,6 +274,7 @@ from graphify.detect import (
     _load_graphifyignore,
     _is_ignored,
 )
+from graphify.ui_server import serve_ui
 
 _WATCHED_EXTENSIONS = CODE_EXTENSIONS | DOC_EXTENSIONS | PAPER_EXTENSIONS | IMAGE_EXTENSIONS
 _CODE_EXTENSIONS = CODE_EXTENSIONS
@@ -2146,7 +2147,10 @@ def _batch_needs_llm_flag(batch: list[Path]) -> bool:
     return _has_non_code([p for p in batch if p.exists()])
 
 
-def watch(watch_path: Path, debounce: float = 3.0) -> None:
+def watch(
+    watch_path: Path, debounce: float = 3.0, *,
+    ui: bool = False, ui_port: int = 8000, ui_open: bool = True,
+) -> None:
     """
     Watch watch_path for new or modified files and auto-update the graph.
 
@@ -2217,6 +2221,15 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
     print(f"[graphify watch] Code changes rebuild graph automatically. "
           f"Doc/image changes require /graphify --update.")
     print(f"[graphify watch] Debounce: {debounce}s")
+
+    if ui:
+        try:
+            serve_ui(watch_path / _GRAPHIFY_OUT, port=ui_port, open_browser=ui_open)
+        except OSError as exc:
+            print(f"[graphify watch] error: {exc}", file=sys.stderr)
+            observer.stop()
+            observer.join()
+            return
 
     try:
         while True:
