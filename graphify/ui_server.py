@@ -53,7 +53,8 @@ def render_graph_html(out_dir: Path) -> bytes:
     exist yet. Never writes to disk — the file on disk is untouched."""
     html_path = _graph_html_path(out_dir)
     if not html_path.exists():
-        return _PLACEHOLDER_HTML.encode("utf-8")
+        script = _POLL_SCRIPT_TEMPLATE.format(mtime="null", interval=_POLL_INTERVAL_MS)
+        return _PLACEHOLDER_HTML.replace("</body>", script + "</body>", 1).encode("utf-8")
     mtime = html_path.stat().st_mtime
     text = html_path.read_text(encoding="utf-8")
     script = _POLL_SCRIPT_TEMPLATE.format(mtime=json.dumps(mtime), interval=_POLL_INTERVAL_MS)

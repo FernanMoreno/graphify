@@ -4141,6 +4141,41 @@ def test_watch_cli_parses_ui_flags_and_starts_server(tmp_path):
             if "UI available at http://" in output:
                 break
         assert "UI available at http://" in output, output
+
+        import json
+        import re
+        import urllib.request
+
+        match = re.search(r"UI available at (http://\S+)", output)
+        assert match, output
+        url = match.group(1)
+        with urllib.request.urlopen(url + "status", timeout=5) as resp:
+            assert json.loads(resp.read()) == {"mtime": None}
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            assert b"fetch('/status')" in resp.read()
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_watch_ui_port_in_use_exits_nonzero(tmp_path):
+    """Finding 1 regression: when the requested --ui port is already bound,
+    watch() must raise SystemExit(1) rather than returning normally (which
+    would let the CLI fall through to exit code 0). serve_ui() binds the
+    port synchronously inside watch(), so this exercises the raise directly
+    without needing a thread."""
+    import socket
+
+    from graphify.watch import watch
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    held_port = blocker.getsockname()[1]
+    try:
+        (tmp_path / "graphify-out").mkdir()
+        with pytest.raises(SystemExit) as exc_info:
+            watch(tmp_path, ui=True, ui_port=held_port, ui_open=False)
+        assert exc_info.value.code == 1
+    finally:
+        blocker.close()

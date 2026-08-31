@@ -2224,12 +2224,13 @@ def watch(
 
     if ui:
         try:
-            serve_ui(watch_path / _GRAPHIFY_OUT, port=ui_port, open_browser=ui_open)
+            serve_ui(watch_path.resolve() / _GRAPHIFY_OUT, port=ui_port, open_browser=ui_open)
         except OSError as exc:
-            print(f"[graphify watch] error: {exc}", file=sys.stderr)
+            print(f"[graphify watch] error: port {ui_port} is already in use "
+                  f"({exc}) - try --port <other>", file=sys.stderr)
             observer.stop()
             observer.join()
-            return
+            raise SystemExit(1)
 
     try:
         while True:
@@ -2256,5 +2257,10 @@ if __name__ == "__main__":
     parser.add_argument("path", nargs="?", default=".", help="Folder to watch (default: .)")
     parser.add_argument("--debounce", type=float, default=3.0,
                         help="Seconds to wait after last change before updating (default: 3)")
+    parser.add_argument("--ui", action="store_true",
+                        help="serve the graph over local HTTP with browser auto-reload")
+    parser.add_argument("--port", type=int, default=8000, help="port for --ui (default 8000)")
+    parser.add_argument("--no-open", dest="ui_open", action="store_false",
+                        help="don't auto-open the browser when --ui starts")
     args = parser.parse_args()
-    watch(Path(args.path), debounce=args.debounce)
+    watch(Path(args.path), debounce=args.debounce, ui=args.ui, ui_port=args.port, ui_open=args.ui_open)

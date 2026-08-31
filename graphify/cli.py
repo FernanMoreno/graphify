@@ -1840,10 +1840,23 @@ def dispatch_command(cmd: str) -> None:
                 ui = True; i_arg += 1
             elif a == "--no-open":
                 ui_open = False; i_arg += 1
-            elif a == "--port" and i_arg + 1 < len(args):
-                ui_port = int(args[i_arg + 1]); i_arg += 2
+            elif a == "--port":
+                if i_arg + 1 >= len(args):
+                    print("error: --port requires an integer", file=sys.stderr)
+                    sys.exit(1)
+                try:
+                    ui_port = int(args[i_arg + 1])
+                except ValueError:
+                    print("error: --port requires an integer", file=sys.stderr)
+                    sys.exit(1)
+                i_arg += 2
             elif a.startswith("--port="):
-                ui_port = int(a.split("=", 1)[1]); i_arg += 1
+                try:
+                    ui_port = int(a.split("=", 1)[1])
+                except ValueError:
+                    print("error: --port requires an integer", file=sys.stderr)
+                    sys.exit(1)
+                i_arg += 1
             elif a.startswith("--"):
                 i_arg += 1
             elif watch_path is None:
