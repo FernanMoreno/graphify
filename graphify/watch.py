@@ -1,6 +1,7 @@
 # monitor a folder and auto-trigger --update when files change
 from __future__ import annotations
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -2226,8 +2227,12 @@ def watch(
         try:
             serve_ui(watch_path.resolve() / _GRAPHIFY_OUT, port=ui_port, open_browser=ui_open)
         except OSError as exc:
-            print(f"[graphify watch] error: port {ui_port} is already in use "
-                  f"({exc}) - try --port <other>", file=sys.stderr)
+            if exc.errno == errno.EADDRINUSE:
+                print(f"[graphify watch] error: port {ui_port} is already in use "
+                      f"({exc}) - try --port <other>", file=sys.stderr)
+            else:
+                print(f"[graphify watch] error: failed to start UI server on port "
+                      f"{ui_port}: {exc}", file=sys.stderr)
             observer.stop()
             observer.join()
             raise SystemExit(1)

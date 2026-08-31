@@ -4179,3 +4179,35 @@ def test_watch_ui_port_in_use_exits_nonzero(tmp_path):
         assert exc_info.value.code == 1
     finally:
         blocker.close()
+
+
+def test_watch_cli_port_flag_rejects_non_integer_value(tmp_path):
+    """Finding 6 regression: `--port <non-integer>` must fail with a clear
+    message and exit 1, not an unguarded ValueError traceback. Covers both
+    the `--port value` and `--port=value` forms."""
+    import subprocess
+    import sys as _sys
+
+    for cli_args in (["--port", "notanumber"], ["--port=notanumber"]):
+        result = subprocess.run(
+            [_sys.executable, "-m", "graphify", "watch", str(tmp_path), *cli_args],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 1, result.stderr
+        assert "error: --port requires an integer" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_watch_cli_port_flag_requires_a_value(tmp_path):
+    """Finding 6 regression: `--port` as the final argument (no value
+    following it) must fail with a clear message and exit 1, not silently
+    keep the default port."""
+    import subprocess
+    import sys as _sys
+
+    result = subprocess.run(
+        [_sys.executable, "-m", "graphify", "watch", str(tmp_path), "--port"],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "error: --port requires an integer" in result.stderr
