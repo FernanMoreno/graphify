@@ -1828,14 +1828,37 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
 
     elif cmd == "watch":
-        watch_path = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
+        args = sys.argv[2:]
+        watch_path: Path | None = None
+        ui = False
+        ui_open = True
+        ui_port = 8000
+        i_arg = 0
+        while i_arg < len(args):
+            a = args[i_arg]
+            if a == "--ui":
+                ui = True; i_arg += 1
+            elif a == "--no-open":
+                ui_open = False; i_arg += 1
+            elif a == "--port" and i_arg + 1 < len(args):
+                ui_port = int(args[i_arg + 1]); i_arg += 2
+            elif a.startswith("--port="):
+                ui_port = int(a.split("=", 1)[1]); i_arg += 1
+            elif a.startswith("--"):
+                i_arg += 1
+            elif watch_path is None:
+                watch_path = Path(a); i_arg += 1
+            else:
+                i_arg += 1
+        if watch_path is None:
+            watch_path = Path(".")
         if not watch_path.exists():
             print(f"error: path not found: {watch_path}", file=sys.stderr)
             sys.exit(1)
         from graphify.watch import watch as _watch
 
         try:
-            _watch(watch_path)
+            _watch(watch_path, ui=ui, ui_port=ui_port, ui_open=ui_open)
         except ImportError as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)

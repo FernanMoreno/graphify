@@ -4112,3 +4112,35 @@ def test_markdown_reconcile_does_not_resurrect_a_deleted_target(tmp_path):
     assert not any(
         edge.get("target") == "b_sem" for edge in links
     ), "no edge should still point at the deleted document's node"
+
+
+def test_watch_cli_parses_ui_flags_and_starts_server(tmp_path):
+    """End-to-end: real subprocess, real graphify.ui_server — confirms the
+    CLI's argv-walk actually reaches watch()/serve_ui() with the right
+    values, not just that the wiring compiles. Port 0 avoids CI collisions.
+    watch() never exits on its own, so this asserts on the startup line
+    then terminates the process rather than waiting for it to finish."""
+    import subprocess
+    import sys as _sys
+    import time as _time
+
+    (tmp_path / "graphify-out").mkdir()
+    proc = subprocess.Popen(
+        [_sys.executable, "-m", "graphify", "watch", str(tmp_path), "--ui", "--port", "0", "--no-open"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        deadline = _time.monotonic() + 10.0
+        output = ""
+        while _time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                _time.sleep(0.1)
+                continue
+            output += line
+            if "UI available at http://" in output:
+                break
+        assert "UI available at http://" in output, output
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
