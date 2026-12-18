@@ -46,6 +46,26 @@ jobs:
       - name: Round-trip the always-on blocks against v8
         run: uv run --frozen python -m tools.skillgen --always-on-roundtrip
 
+  import-contracts:
+    # Architecture boundaries declared in .importlinter (acyclic siblings,
+    # layered pipeline direction, extractor/orchestration isolation, ...).
+    # Single job, not part of the test matrix: the import graph doesn't
+    # depend on the Python version, so running it once is sufficient.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Check architecture contracts (import-linter)
+        run: uv run --frozen lint-imports
+
   test:
     runs-on: ubuntu-latest
     strategy:

@@ -1,0 +1,78 @@
+# AI-PROJECT-MANAGER-COMPOSITION-V2
+#
+# Baseline universal rule: no dependency cycles between sibling packages.
+# Domain/layer/forbidden/independence contracts below are derived from the
+# source-verified architecture and intentionally keep known violations visible.
+
+[importlinter]
+root_package = graphify
+
+[importlinter:contract:extractors-acyclic]
+name = Extractor implementations must remain acyclic
+type = acyclic_siblings
+ancestors = graphify.extractors
+depth = 10
+broken_contract_guidance = Keep extractor implementations independent; move shared behavior to a lower-level helper instead of introducing extractor-to-extractor cycles.
+
+[importlinter:contract:exporters-acyclic]
+name = Exporter implementations must remain acyclic
+type = acyclic_siblings
+ancestors = graphify.exporters
+depth = 10
+broken_contract_guidance = Keep exporter implementations independent; share serialization behavior through a lower-level helper.
+
+[importlinter:contract:pipeline-layers]
+name = Pipeline dependencies point toward lower-level modules
+type = layers
+containers = graphify
+layers =
+    __main__ : cli : watch : serve : install : benchmark
+    export : report : wiki : callflow_html : tree_html
+    analyze
+    build
+    extract
+    detect
+    security
+    paths
+    validate | ids
+broken_contract_guidance = Preserve the scan-to-query direction: orchestration and presentation may use lower layers, but lower layers must not import higher-level orchestration. Refactor shared behavior into a lower layer when a dependency is legitimate.
+
+[importlinter:contract:extractor-boundaries]
+name = Extractors do not depend on orchestration
+type = forbidden
+source_modules = graphify.extractors.*
+forbidden_modules =
+    graphify.__main__
+    graphify.cli
+    graphify.install
+    graphify.serve
+    graphify.watch
+    graphify.extract
+allow_indirect_imports = false
+as_packages = true
+broken_contract_guidance = Extractors may depend on parsing and model helpers, but not on orchestration, CLI, or the extractor registry. Move shared types or registration seams downward to remove the coupling.
+
+[importlinter:contract:minhash-ownership]
+name = Minhash implementation has one owning importer
+type = protected
+protected_modules = graphify._minhash
+allowed_importers = graphify.dedup
+as_packages = false
+broken_contract_guidance = Keep the private minhash implementation behind graphify.dedup; expose a deliberate public abstraction if another subsystem needs it.
+
+[importlinter:contract:low-level-independence]
+name = Core utility modules remain independent
+type = independence
+modules =
+    graphify.ids
+    graphify.validate
+    graphify.cluster
+    graphify._minhash
+broken_contract_guidance = Keep these utility modules independent from one another; place shared primitives in a lower-level module rather than creating peer coupling.
+
+[importlinter:contract:acyclic-siblings]
+name = Sibling packages must remain acyclic
+type = acyclic_siblings
+ancestors = graphify
+depth = 10
+broken_contract_guidance = Do not suppress this contract to make the gate green. Remove the reported cycle by extracting shared behavior or inverting the dependency at the owning boundary.

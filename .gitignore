@@ -40,3 +40,11 @@ paper/
 
 # macOS Finder metadata
 .DS_Store
+
+#AI
+.agents/
+.ai/
+.specify/
+specs/
+AI_WORKFLOW.md
+CLAUDE.md

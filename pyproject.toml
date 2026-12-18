@@ -119,6 +119,7 @@ dev = [
     "tree-sitter-hcl>=1.2.0",
     "tree-sitter-ocaml>=0.25.0",
     "tree-sitter-commonlisp>=0.4.1",
+    "import-linter>=2.14",
 ]
 
 [tool.uv]
