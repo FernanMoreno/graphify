@@ -158,6 +158,57 @@ def test_global_add_creates_global_graph(tmp_path):
     assert "repoA" in manifest["repos"]
 
 
+def test_global_add_rejects_malformed_source_graph(tmp_path):
+    src_graph = tmp_path / "graph.json"
+    src_graph.write_text("[]", encoding="utf-8")
+
+    from graphify.global_graph import global_add
+
+    with pytest.raises(ValueError, match="root must be a JSON object"):
+        global_add(src_graph, "repoA")
+
+
+def test_global_add_recovers_from_malformed_manifest_schema(tmp_path):
+    src_graph = tmp_path / "graph.json"
+    G = _make_graph([{"id": "userservice", "label": "UserService", "source_file": "src/user.py"}])
+    _graph_to_json(G, src_graph)
+
+    global_dir = tmp_path / ".graphify"
+    manifest_path = global_dir / "global-manifest.json"
+    global_dir.mkdir()
+    manifest_path.write_text("[]", encoding="utf-8")
+    with patch("graphify.global_graph._GLOBAL_DIR", global_dir), \
+         patch("graphify.global_graph._GLOBAL_GRAPH", global_dir / "global-graph.json"), \
+         patch("graphify.global_graph._GLOBAL_MANIFEST", manifest_path):
+        from graphify.global_graph import global_add
+
+        result = global_add(src_graph, "repoA")
+
+    assert result["skipped"] is False
+    assert manifest_path.exists()
+    assert list(global_dir.glob("global-manifest.json.corrupt.*"))
+
+
+def test_global_add_recovers_from_scalar_repo_entry(tmp_path):
+    src_graph = tmp_path / "graph.json"
+    G = _make_graph([{"id": "x", "label": "X", "source_file": "x.py"}])
+    _graph_to_json(G, src_graph)
+
+    global_dir = tmp_path / ".graphify"
+    manifest_path = global_dir / "global-manifest.json"
+    global_dir.mkdir()
+    manifest_path.write_text(json.dumps({"version": 1, "repos": {"repoA": "corrupt"}}), encoding="utf-8")
+    with patch("graphify.global_graph._GLOBAL_DIR", global_dir), \
+         patch("graphify.global_graph._GLOBAL_GRAPH", global_dir / "global-graph.json"), \
+         patch("graphify.global_graph._GLOBAL_MANIFEST", manifest_path):
+        from graphify.global_graph import global_add
+
+        result = global_add(src_graph, "repoA")
+
+    assert result["skipped"] is False
+    assert list(global_dir.glob("global-manifest.json.corrupt.*"))
+
+
 def test_global_add_skip_on_unchanged_hash(tmp_path):
     src_graph = tmp_path / "graph.json"
     G = _make_graph([{"id": "userservice", "label": "UserService", "source_file": "src/user.py"}])
@@ -172,6 +223,26 @@ def test_global_add_skip_on_unchanged_hash(tmp_path):
         result2 = global_add(src_graph, "repoA")
 
     assert result2["skipped"] is True
+
+
+def test_global_add_rebuilds_when_global_graph_is_missing(tmp_path):
+    src_graph = tmp_path / "graph.json"
+    G = _make_graph([{"id": "userservice", "label": "UserService", "source_file": "src/user.py"}])
+    _graph_to_json(G, src_graph)
+
+    global_dir = tmp_path / ".graphify"
+    global_graph_path = global_dir / "global-graph.json"
+    with patch("graphify.global_graph._GLOBAL_DIR", global_dir), \
+         patch("graphify.global_graph._GLOBAL_GRAPH", global_graph_path), \
+         patch("graphify.global_graph._GLOBAL_MANIFEST", global_dir / "global-manifest.json"):
+        from graphify.global_graph import global_add
+
+        global_add(src_graph, "repoA")
+        global_graph_path.unlink()
+        result = global_add(src_graph, "repoA")
+
+    assert result["skipped"] is False
+    assert global_graph_path.exists()
 
 
 def test_global_add_two_repos_no_collision(tmp_path):
@@ -383,5 +454,6 @@ def test_global_add_rejects_oversized_source_graph(monkeypatch, tmp_path):
          patch("graphify.global_graph._GLOBAL_GRAPH", global_dir / "global-graph.json"), \
          patch("graphify.global_graph._GLOBAL_MANIFEST", global_dir / "global-manifest.json"):
         from graphify.global_graph import global_add
-        with pytest.raises(ValueError, match="exceeds"):
-            global_add(src_graph, "repoA")
+        with patch("graphify.global_graph._file_hash", side_effect=AssertionError("hashed before cap")):
+            with pytest.raises(ValueError, match="exceeds"):
+                global_add(src_graph, "repoA")

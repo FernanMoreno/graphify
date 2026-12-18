@@ -10,6 +10,8 @@ import pytest
 from graphify.transcribe import (
     VIDEO_EXTENSIONS,
     build_whisper_prompt,
+    download_audio,
+    is_url,
     transcribe,
     transcribe_all,
 )
@@ -25,6 +27,46 @@ def test_video_extensions_set():
     assert ".wav" in VIDEO_EXTENSIONS
     assert ".mov" in VIDEO_EXTENSIONS
     assert ".py" not in VIDEO_EXTENSIONS
+
+
+def test_www_url_is_normalized_before_audio_download(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_validate(url):
+        seen["validated"] = url
+        return url
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download):
+            seen["downloaded"] = url
+            assert download is True
+            output = Path(self.options["outtmpl"].replace("%(ext)s", "m4a"))
+            output.write_bytes(b"audio")
+            return {"ext": "m4a"}
+
+    monkeypatch.setattr("graphify.security.validate_url", fake_validate)
+    monkeypatch.setattr(
+        "graphify.transcribe._get_yt_dlp",
+        lambda: type("YTDLP", (), {"YoutubeDL": FakeYoutubeDL}),
+    )
+
+    assert is_url("www.youtube.com/watch?v=abc")
+    out = download_audio("www.youtube.com/watch?v=abc", tmp_path)
+
+    assert out.read_bytes() == b"audio"
+    assert seen == {
+        "validated": "https://www.youtube.com/watch?v=abc",
+        "downloaded": "https://www.youtube.com/watch?v=abc",
+    }
 
 
 # ---------------------------------------------------------------------------

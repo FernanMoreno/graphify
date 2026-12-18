@@ -30,7 +30,9 @@ Signatures below are the real ones - `tests/test_architecture_doc.py` imports ev
 | `security.py` | `validate_url`, `safe_fetch`, `validate_graph_path`, `sanitize_label` | URL / path / label → validated value, or raises |
 | `validate.py` | `validate_extraction(data)`, `assert_valid(data)` | extraction dict → **list of schema error strings** (`validate_extraction` returns them; `assert_valid` raises) |
 | `serve.py` | `serve(graph_path)`, `serve_http(graph_path, *, host, port, ...)` | graph file path → MCP stdio server / HTTP server |
-| `watch.py` | `watch(watch_path, debounce=3.0)`, `check_update(watch_path)` | directory → rebuild on change; `check_update` reports whether a re-extraction is pending |
+| `query_service.py` | `GraphQueryService.query(question, *, depth=1, limit=20, strategy="auto", ...)` | question → `QueryResult` (BM25-ranked nodes + induced edges with confidence, for `query_graph_structured` and any non-MCP caller); `depth`/`limit` are capped (6/1000), BFS skips expanding through high-degree hubs. Transport-independent — no `graphify.serve` import |
+| `watch.py` | `watch(watch_path, debounce=3.0, *, ui=False, ui_port=8000, ui_open=True)`, `check_update(watch_path)` | directory → rebuild on change; `check_update` reports whether a re-extraction is pending; `ui=True` also serves the graph over local HTTP with browser auto-reload (`ui_server.py`) |
+| `ui_server.py` | `serve_ui(out_dir, *, host="127.0.0.1", port=8000, open_browser=True)` | `graphify-out/` dir → `http.server.ThreadingHTTPServer` on a daemon thread; serves `graph.html` with a poll script injected at serve time (the file on disk is never modified) |
 | `benchmark.py` | `run_benchmark(graph_path)` | graph file → corpus vs subgraph token comparison |
 
 ### Calling `extract()` from your own code

@@ -82,7 +82,20 @@ def build_tree(
     graph's ``source_file`` paths — every file would silently attach flat
     to the root and the hierarchy would be lost (#2534).
     """
-    nodes: List[Dict[str, Any]] = list(graph.get("nodes", []))
+    if not isinstance(graph, dict):
+        raise ValueError("graph file root must be a JSON object")
+    raw_nodes = graph.get("nodes")
+    if not isinstance(raw_nodes, list):
+        raise ValueError("graph file 'nodes' must be a JSON list")
+    if any(not isinstance(node, dict) for node in raw_nodes):
+        raise ValueError("graph file 'nodes' entries must be JSON objects")
+    if max_children < 0:
+        raise ValueError("--max-children must be non-negative")
+    for node in raw_nodes:
+        source_file = node.get("source_file")
+        if source_file is not None and not isinstance(source_file, str):
+            raise ValueError("graph file 'source_file' values must be strings")
+    nodes: List[Dict[str, Any]] = list(raw_nodes)
     file_nodes = [n for n in nodes if n.get("source_file")]
     if not file_nodes:
         return {"name": "(empty graph)", "total_count": 0, "children": []}
@@ -132,6 +145,8 @@ def build_tree(
         sym_children: List[Dict[str, Any]] = []
         for n in syms:
             label = n.get("label", n.get("id", "?"))
+            if not isinstance(label, str):
+                label = str(label)
             # Skip the redundant file-name node graphify emits (bare basename or
             # the directory-qualified form from the #2032 disambiguation pass).
             if n.get("file_type") == "code":

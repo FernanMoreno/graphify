@@ -3,7 +3,10 @@ from pathlib import Path
 import networkx as nx
 import pytest
 from networkx.readwrite import json_graph
-from graphify.build import build_from_json, build, build_merge, edge_data, edge_datas, dedupe_edges, dedupe_nodes
+from graphify.build import (
+    build_from_json, build, build_merge, edge_data, edge_datas, dedupe_edges, dedupe_nodes,
+    _merge_ast_llm_ghosts, _build_norm_to_id_index, _add_edges_to_graph, _attach_hyperedges,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1627,3 +1630,167 @@ def test_derive_prune_root_recovers_root_from_posix_absolute_prune_sources():
     assert _derive_prune_root(
         ["/home/ci/build/repo/docs/a.md"], stored
     ) == "/home/ci/build/repo"
+
+
+# --- Unit tests for build_from_json()'s decomposed phases (specs/004-build-graph-decomposition) ---
+# These call the extracted units directly, bypassing build_from_json()'s full
+# pipeline, to prove SC-001 (independent testability).
+
+def _graph_with(*node_specs):
+    """Build a nx.Graph + node_set from (id, attrs) pairs."""
+    G = nx.Graph()
+    for nid, attrs in node_specs:
+        G.add_node(nid, **attrs)
+    return G, set(G.nodes())
+
+
+# --- _merge_ast_llm_ghosts ---
+
+def test_merge_ast_llm_ghosts_no_ghosts_is_noop():
+    G, node_set = _graph_with(
+        ("a_ast", {"label": "foo", "source_file": "f.py", "_origin": "ast"}),
+    )
+    remap = _merge_ast_llm_ghosts(G, node_set)
+    assert remap == {}
+    assert set(G.nodes()) == {"a_ast"}
+
+
+def test_merge_ast_llm_ghosts_clear_pair_merges():
+    G, node_set = _graph_with(
+        ("a_ast", {"label": "foo", "source_file": "f.py", "_origin": "ast"}),
+        ("a_llm", {"label": "foo", "source_file": "f.py", "source_location": "L1"}),
+    )
+    remap = _merge_ast_llm_ghosts(G, node_set)
+    assert remap == {"a_llm": "a_ast"}
+    assert "a_llm" not in G
+    assert "a_llm" not in node_set
+    assert "a_ast" in G
+
+
+def test_merge_ast_llm_ghosts_ambiguous_ast_collision_merges_nothing():
+    """Two AST nodes sharing a (source_file, label) key is ambiguous — the
+    ghost sharing that key must NOT be merged into either (#1257 guard)."""
+    G, node_set = _graph_with(
+        ("a1_ast", {"label": "foo", "source_file": "f.py", "_origin": "ast"}),
+        ("a2_ast", {"label": "foo", "source_file": "f.py", "_origin": "ast"}),
+        ("a_llm", {"label": "foo", "source_file": "f.py", "source_location": "L1"}),
+    )
+    remap = _merge_ast_llm_ghosts(G, node_set)
+    assert remap == {}
+    assert {"a1_ast", "a2_ast", "a_llm"} <= set(G.nodes())
+
+
+# --- _build_norm_to_id_index ---
+
+def test_build_norm_to_id_index_maps_ghost_and_normalized_ghost_to_canonical():
+    G, node_set = _graph_with(
+        ("Session_ValidateToken", {"label": "ValidateToken", "source_file": "s.py"}),
+    )
+    ghost_remap = {"old_ghost_id": "Session_ValidateToken"}
+    norm_to_id = _build_norm_to_id_index(G, node_set, ghost_remap)
+    assert norm_to_id["old_ghost_id"] == "Session_ValidateToken"
+    from graphify.build import _normalize_id
+    assert norm_to_id[_normalize_id("old_ghost_id")] == "Session_ValidateToken"
+    # Case/punctuation-tolerant self-mapping for every real node too.
+    assert norm_to_id[_normalize_id("Session_ValidateToken")] == "Session_ValidateToken"
+
+
+def test_build_norm_to_id_index_unambiguous_legacy_alias_committed():
+    G, node_set = _graph_with(
+        ("pkg_foo_v2", {"label": "foo.py", "source_file": "pkg/foo.py"}),
+    )
+    norm_to_id = _build_norm_to_id_index(G, node_set, {})
+    # Old zero-parent stem form ("foo") had exactly one claimant -> committed.
+    assert norm_to_id.get("foo") == "pkg_foo_v2"
+
+
+def test_build_norm_to_id_index_ambiguous_legacy_alias_not_committed():
+    G, node_set = _graph_with(
+        ("pkg_foo_v2", {"label": "foo.py", "source_file": "pkg/foo.py"}),
+        ("other_foo_v2", {"label": "foo.py", "source_file": "other/foo.py"}),
+    )
+    norm_to_id = _build_norm_to_id_index(G, node_set, {})
+    # Two different files alias to the same old zero-parent stem "foo" ->
+    # ambiguous, guard must refuse to commit either as the winner.
+    assert "foo" not in norm_to_id
+
+
+# --- _add_edges_to_graph ---
+
+def test_add_edges_to_graph_specific_relation_beats_generic_duplicate():
+    G, node_set = _graph_with(
+        ("a", {"label": "a", "source_file": "a.py"}),
+        ("b", {"label": "b", "source_file": "b.py"}),
+    )
+    extraction = {
+        "edges": [
+            {"source": "a", "target": "b", "relation": "references", "confidence": "INFERRED"},
+            {"source": "a", "target": "b", "relation": "calls", "confidence": "EXTRACTED"},
+        ]
+    }
+    _add_edges_to_graph(G, extraction, node_set, {}, None)
+    assert G.number_of_edges() == 1
+    assert edge_data(G, "a", "b")["relation"] == "calls"
+
+
+def test_add_edges_to_graph_drops_cross_language_inferred_call():
+    G, node_set = _graph_with(
+        ("py_fn", {"label": "run", "source_file": "a.py"}),
+        ("ts_fn", {"label": "run", "source_file": "b.ts"}),
+    )
+    extraction = {
+        "edges": [
+            {"source": "py_fn", "target": "ts_fn", "relation": "calls", "confidence": "INFERRED"},
+        ]
+    }
+    _add_edges_to_graph(G, extraction, node_set, {}, None)
+    assert G.number_of_edges() == 0
+
+
+def test_add_edges_to_graph_sanitizes_null_weight():
+    G, node_set = _graph_with(
+        ("a", {"label": "a", "source_file": "a.py"}),
+        ("b", {"label": "b", "source_file": "b.py"}),
+    )
+    extraction = {"edges": [{"source": "a", "target": "b", "relation": "calls", "weight": None}]}
+    _add_edges_to_graph(G, extraction, node_set, {}, None)
+    assert edge_data(G, "a", "b")["weight"] == 1.0
+
+
+def test_add_edges_to_graph_preserves_direction_on_undirected_graph():
+    G, node_set = _graph_with(
+        ("a", {"label": "a", "source_file": "a.py"}),
+        ("b", {"label": "b", "source_file": "b.py"}),
+    )
+    extraction = {"edges": [{"source": "a", "target": "b", "relation": "calls"}]}
+    _add_edges_to_graph(G, extraction, node_set, {}, None)
+    data = edge_data(G, "a", "b")
+    assert data["_src"] == "a" and data["_tgt"] == "b"
+
+
+# --- _attach_hyperedges ---
+
+def test_attach_hyperedges_remaps_unresolved_member_via_norm_to_id():
+    G, node_set = _graph_with(("a", {"label": "a", "source_file": "a.py"}))
+    extraction = {"hyperedges": [{"id": "h1", "nodes": ["a_old_alias"]}]}
+    norm_to_id = {"a_old_alias": "a"}
+    _attach_hyperedges(G, extraction, node_set, norm_to_id, None)
+    assert G.graph["hyperedges"] == [{"id": "h1", "nodes": ["a"]}]
+
+
+def test_attach_hyperedges_drops_hyperedge_with_no_valid_members(capsys):
+    G, node_set = _graph_with(("a", {"label": "a", "source_file": "a.py"}))
+    extraction = {"hyperedges": [{"id": "h1", "nodes": ["nonexistent"]}]}
+    _attach_hyperedges(G, extraction, node_set, {}, None)
+    assert G.graph.get("hyperedges") == []
+    assert "dropping hyperedge" in capsys.readouterr().err
+
+
+def test_attach_hyperedges_full_wipeout_explicit_empty_list_and_warning(capsys):
+    """#2485: every incoming hyperedge fails revalidation -> explicit empty
+    list (not simply absent), with a loud warning."""
+    G, node_set = _graph_with(("a", {"label": "a", "source_file": "a.py"}))
+    extraction = {"hyperedges": [{"id": "h1", "nodes": ["gone1"]}, {"id": "h2", "nodes": ["gone2"]}]}
+    _attach_hyperedges(G, extraction, node_set, {}, None)
+    assert G.graph["hyperedges"] == []
+    assert "all 2 hyperedge(s) were" in capsys.readouterr().err

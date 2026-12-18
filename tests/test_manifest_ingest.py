@@ -75,6 +75,29 @@ def test_pom_parses_artifact_and_deps(tmp_path):
     assert any(e["target"] == "pkg_org_lib_core" for e in r["edges"])
 
 
+def test_pom_accepts_single_quoted_default_namespace(tmp_path):
+    p = _write(
+        tmp_path / "pom.xml",
+        "<project xmlns='http://maven.apache.org/POM/4.0.0'>"
+        "<groupId>com.example</groupId>"
+        "<artifactId>single-quoted-namespace</artifactId>"
+        "</project>",
+    )
+
+    r = extract_package_manifest(p)
+
+    assert _pkg_nodes(r)[0]["label"] == "com.example:single-quoted-namespace"
+
+
+def test_manifest_with_non_string_package_name_does_not_crash(tmp_path):
+    for filename, body in (
+        ("apm.yml", "name: 123\n"),
+        ("pyproject.toml", "[project]\nname = 123\n"),
+    ):
+        result = extract_package_manifest(_write(tmp_path / filename, body))
+        assert result["nodes"] == [] and result["edges"] == []
+
+
 # ── #1377: a package referenced by N manifests is ONE node ───────────────────
 
 def test_apm_dependency_collapses_to_single_canonical_node(tmp_path):
@@ -112,6 +135,18 @@ def test_malformed_manifest_does_not_crash(tmp_path):
     p = _write(tmp_path / "pom.xml", "<project><not closed")
     r = extract_package_manifest(p)  # parse error -> empty, no exception
     assert r["nodes"] == [] and r["edges"] == []
+
+
+def test_pom_rejects_entity_declarations_before_expansion(tmp_path):
+    p = _write(
+        tmp_path / "pom.xml",
+        "<!DOCTYPE project [<!ENTITY packageName 'expanded'>]>\n"
+        "<project><artifactId>&packageName;</artifactId></project>\n",
+    )
+    r = extract_package_manifest(p)
+
+    assert r["nodes"] == [] and r["edges"] == []
+    assert "entity" in r["error"].lower()
 
 
 # ── #2434: Cargo.toml joins pyproject.toml/go.mod/pom.xml as a package manifest ─

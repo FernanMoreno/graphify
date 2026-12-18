@@ -131,6 +131,9 @@ Graf qurilgandan so'ng, loyihangizda buni bir marta bajaring:
 graphify hook install              # Git ilgaklarini o'rnatish
 graphify update ./src              # kod fayllarini qayta chiqarish, LLM siz
 graphify watch ./src               # grafni avtomatik yangilash
+graphify watch ./src --ui                          # grafni lokal HTTP orqali brauzerni avtomatik yangilash bilan taqdim etadi
+graphify watch ./src --ui --port 3000               # moslashtirilgan port (standart 8000)
+graphify watch ./src --ui --no-open                 # brauzerni avtomatik ochmaslik
 ```
 
 ## Nima olasiz

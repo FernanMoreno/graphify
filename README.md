@@ -29,9 +29,9 @@
 
 Type `/graphify` in your AI coding assistant and it maps your entire project (code, docs, PDFs, images, videos) into a **knowledge graph** you can **query instead of grepping** through files.
 
-- **Code maps for free, fully local.** Code is parsed with tree-sitter AST: deterministic, no LLM, nothing leaves your machine. (Docs, PDFs, images and video use your assistant's model, or a configured API key, for a semantic pass.)
+- **Code maps for free, fully local.** Code is parsed with tree-sitter AST: deterministic, no LLM, nothing leaves your machine. Docs, PDFs and images can use an API/backend, or any MCP client can execute the semantic pass through Graphify's provider-neutral job protocol.
 - **Every edge is explained.** Each connection is tagged `EXTRACTED` (explicit in the source) or `INFERRED` (resolved by graphify), so you can tell what was read directly from what was inferred.
-- **Not a vector index.** No embeddings, no vector store: a real graph you traverse. Ask a question, trace the path between two things, or explain one concept.
+- **Graph first, embeddings optional.** The default is a real graph you traverse. A validated sidecar embedding index can add semantic retrieval when an evaluation shows it helps; it never becomes a prerequisite and is never silently built.
 
 > Want this always-on, updating in the background across your code, docs, and meetings rather than only on demand? That is what we are building at **[graphify.com](https://graphify.com)**, and early access is open now at **[app.graphify.com](https://app.graphify.com/login)**.
 
@@ -111,7 +111,7 @@ What you get out of the box:
 | **Query, path, explain** | Ask a question, trace the path between two things, or explain one concept, all against `graph.json` |
 | **Rationale + doc refs** | `# NOTE:` / `# WHY:` comments and ADR/RFC citations become first-class nodes linked to the code |
 | **Beyond code** | Docs, PDFs, images, and video/audio all map into the same graph |
-| **Local-first** | Code is parsed locally with tree-sitter (no LLM, nothing leaves your machine); only the semantic pass over docs/media calls a backend, and only if you configure one |
+| **Local-first** | Code is parsed locally with tree-sitter; semantic work is optional and can be delegated to the MCP client/model already in use, with no Graphify API key prerequisite |
 
 ---
 
@@ -480,9 +480,40 @@ kimi mcp add --transport stdio graphify -- python -m graphify.serve graphify-out
 # or serve over HTTP so a whole team points at one URL (no local graphify needed):
 python -m graphify.serve graphify-out/graph.json --transport http --port 8080
 python -m graphify.serve graphify-out/graph.json --transport http --host 0.0.0.0 --api-key "$SECRET"
+
+# print portable, credential-free registration metadata for any MCP client
+graphify mcp-config --graph graphify-out/graph.json
 ```
 
-The MCP server gives your assistant structured access: `query_graph`, `get_node`, `get_neighbors`, `shortest_path`, `list_prs`, `get_pr_impact`, `triage_prs`.
+The MCP server gives any MCP-compatible client structured access to the existing graph tools plus `query_graph_structured`, `prepare_semantic_extraction`, `submit_semantic_extraction`, `apply_semantic_extraction`, and optional embedding operations. The semantic tools accept descriptive client/model metadata; they do not enumerate or require a particular vendor.
+
+The client-executed semantic flow is:
+
+```bash
+graphify semantic prepare ./docs --graph graphify-out/graph.json
+# execute the returned chunks with the model/client of your choice
+graphify semantic submit --jobs graphify-out/semantic-jobs \
+  --operation-id sem-... --result semantic-result.json
+graphify semantic apply --jobs graphify-out/semantic-jobs \
+  --operation-id sem-... --graph graphify-out/graph.json --root .
+```
+
+The same prepare/submit/apply contract is available through MCP. `apply` rejects stale graph or source bytes and is idempotent; with `--root` it also updates the semantic cache and incremental manifest.
+
+Optional embeddings use the same client-neutral boundary:
+
+```bash
+graphify embeddings prepare graphify-out/graph.json
+graphify embeddings submit --jobs graphify-out/embedding-jobs \
+  --operation-id emb-... --vectors vectors.json --model my-model
+graphify embeddings apply --jobs graphify-out/embedding-jobs \
+  --operation-id emb-... --graph graphify-out/graph.json
+graphify query "semantic question" --strategy auto --embedding-root graphify-out/retrieval
+```
+
+`auto` uses the sidecar only when its graph fingerprint and query vector are valid; otherwise it reports a deterministic graph+lexical fallback. The explicit Ollama adapter is opt-in with `graphify embeddings build ... --provider ollama --model ...`.
+
+The lexical half of every strategy (`lexical`, `graph+lexical`, `hybrid`) ranks with real BM25 — IDF, term-frequency saturation, document-length normalization — not a fixed-bonus heuristic; `hybrid` fuses it with embedding and graph-distance rank via reciprocal-rank weighting (0.50/0.35/0.15). `query_graph_structured`'s JSON result also carries `edges` between the returned nodes (relation, `confidence`: `EXTRACTED`/`INFERRED`/`AMBIGUOUS`, context), at parity with `query_graph`'s inline confidence tags in its text output; `depth` (max 6) and `limit` (max 1000) are both bounded so a client-supplied value can't trigger an unbounded traversal or payload.
 
 ### Shared HTTP server
 
@@ -530,6 +561,7 @@ These are only needed for **headless / CI extraction** (`graphify extract`). Whe
 | `DEEPSEEK_API_KEY` | DeepSeek backend | `--backend deepseek` |
 | `MOONSHOT_API_KEY` | Kimi Code backend | `--backend kimi` |
 | `OLLAMA_BASE_URL` | Ollama local inference URL | `--backend ollama` (default: `http://localhost:11434`) |
+| `OLLAMA_EMBEDDING_BASE_URL` | Optional Ollama native embedding URL; otherwise `OLLAMA_BASE_URL` is reused | `graphify embeddings build --provider ollama` |
 | `OLLAMA_MODEL` | Ollama model name | `--backend ollama` (default: auto-detect) |
 | `GRAPHIFY_OLLAMA_NUM_CTX` | Override Ollama KV-cache window size | optional — auto-sized by default |
 | `GRAPHIFY_OLLAMA_KEEP_ALIVE` | Minutes to keep Ollama model loaded | optional — set `0` to unload after each chunk |
@@ -561,7 +593,7 @@ These are only needed for **headless / CI extraction** (`graphify extract`). Whe
 
 - **Code files** — processed locally via tree-sitter. Nothing leaves your machine. A code-only corpus requires no API key — `graphify extract` runs fully offline. On a mixed repo, add `--code-only` to index just the code and skip the docs/PDFs/images that would otherwise need an LLM.
 - **Video / audio** — transcribed locally with faster-whisper. Nothing leaves your machine.
-- **Docs, PDFs, images** — sent to your AI assistant for semantic extraction (via the `/graphify` skill, using whatever model your IDE session runs). Headless `graphify extract` requires `GEMINI_API_KEY` / `GOOGLE_API_KEY` (Gemini), `MOONSHOT_API_KEY` (Kimi), `ANTHROPIC_API_KEY` (Claude), `OPENAI_API_KEY` (OpenAI), `DEEPSEEK_API_KEY` (DeepSeek), a running Ollama instance (`OLLAMA_BASE_URL`), AWS credentials via the standard provider chain (Bedrock - no API key needed, uses IAM), or the `claude` CLI binary (Claude Code - no API key needed, uses your Claude subscription). The `--dedup-llm` flag uses the same key.
+- **Docs, PDFs, images** — can be sent to your AI assistant through the `/graphify` skill or any MCP client using the semantic prepare/submit/apply protocol. A headless `graphify extract` without an available backend now preserves structural output and creates a client-neutral semantic job instead of failing because an API key is absent. Configured server backends (including Ollama, Bedrock and `claude-cli`) remain explicit options.
 - **Data residency** — `graphify extract` auto-detects which provider to use based on which API key is set (priority: Gemini → Kimi → Claude → OpenAI → DeepSeek → Azure → Bedrock → Ollama). For code with data-residency requirements, use `--backend ollama` (fully local) or pass an explicit `--backend` flag. Kimi (`MOONSHOT_API_KEY`) routes to Moonshot AI servers in China.
 - **No telemetry**, no usage tracking, no analytics.
 - **Query logging** — every `graphify query`, `graphify path`, `graphify explain`, and MCP `query_graph` call is logged to `~/.cache/graphify-queries.log` in JSON Lines format (timestamp, question, corpus, nodes returned, duration). Full subgraph responses are **not** stored by default. Set `GRAPHIFY_QUERY_LOG_DISABLE=1` to opt out, or `GRAPHIFY_QUERY_LOG=/dev/null` to silence without disabling the code path.
@@ -639,10 +671,10 @@ git config --global alias.gpull '!git pull && graphify update .'
 ```
 Confirm the hooks are active with `graphify hook status`; re-run `graphify hook install` after an interpreter upgrade/reinstall to refresh them.
 
-**Extraction returns empty nodes/edges for docs or PDFs**
-Docs, PDFs, and images require an LLM call — code-only corpora need no key. Check that your API key is set and the backend is correct:
+**Extraction returns only structural nodes for docs or PDFs**
+Without a configured backend, this is expected: Graphify writes a client-neutral semantic job so the current model/client can process the chunks later. Inspect the operation ID in the command output, or prepare explicitly with:
 ```bash
-ANTHROPIC_API_KEY=sk-... graphify extract ./docs --backend claude
+graphify semantic prepare ./docs --graph graphify-out/graph.json
 ```
 
 **Skill version mismatch warning in your IDE**
@@ -774,6 +806,12 @@ graphify extract ./docs --no-cluster           # raw extraction only, skip clust
 graphify extract ./docs --timing               # print per-stage wall-clock timings to stderr (also works on cluster-only)
 graphify extract ./docs --force                # overwrite graph.json even if new graph has fewer nodes (use after refactors or to clear ghost duplicates)
 graphify extract ./docs --dedup-llm            # LLM tiebreaker for ambiguous entity pairs (uses same API key)
+graphify semantic prepare ./docs --graph graphify-out/graph.json  # client-neutral semantic hand-off; no API key required
+graphify semantic submit --jobs graphify-out/semantic-jobs --operation-id sem-... --result semantic-result.json
+graphify semantic apply --jobs graphify-out/semantic-jobs --operation-id sem-... --graph graphify-out/graph.json --root .
+graphify embeddings prepare graphify-out/graph.json                 # prepare texts for any embedding client
+graphify embeddings build graphify-out/graph.json --provider ollama --model nomic-embed-text  # explicit local adapter
+graphify benchmark retrieval --graph graphify-out/graph.json --dataset benchmarks/retrieval/cases.json --strategies graph,lexical,hybrid,embedding --k 5,10 --json graphify-out/retrieval-eval.json
 graphify extract ./src --no-dedup              # skip entity dedup; on an incremental merge this also arms the shrink guard that refuses to drop untouched files' nodes
 graphify extract ./docs --global --as myrepo   # extract and register into the cross-project global graph
 GRAPHIFY_MAX_OUTPUT_TOKENS=32768 graphify extract ./docs --backend claude  # raise output cap for dense corpora
@@ -801,6 +839,9 @@ graphify clone https://github.com/karpathy/nanoGPT
 graphify merge-graphs a.json b.json --out merged.json
 graphify --version                                    # print installed version
 graphify watch ./src
+graphify watch ./src --ui                          # serve the graph over local HTTP with browser auto-reload on rebuild
+graphify watch ./src --ui --port 3000               # custom port (default 8000)
+graphify watch ./src --ui --no-open                 # don't auto-open the browser
 graphify check-update ./src
 graphify update ./src
 graphify update ./src --no-cluster  # skip reclustering, write raw AST graph only

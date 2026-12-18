@@ -56,6 +56,31 @@ def test_extract_exits_nonzero_when_ast_extraction_raises(
     )
 
 
+def test_extract_rejects_single_file_target_instead_of_empty_graph(
+    monkeypatch, tmp_path, capsys
+):
+    """BUGS.md B-001: `graphify extract <file>` used to exit 0 with a 0-node
+    graph.json — os.walk(<file>) enumerates nothing, so the file was never
+    actually scanned. Reject a file target up front instead."""
+    target = tmp_path / "how-it-works.md"
+    target.write_text("# Notes\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "extract", str(target), "--no-cluster", "--out", str(out_dir)],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        mainmod.main()
+
+    assert exc_info.value.code == 1
+    assert "must be a directory" in capsys.readouterr().err
+    assert not (out_dir / "graphify-out" / "graph.json").exists()
+
+
 def test_extract_allow_partial_continues_past_ast_failure(
     monkeypatch, tmp_path, capsys
 ):
@@ -828,14 +853,10 @@ def test_extract_out_keeps_project_root_clean(monkeypatch, tmp_path):
     )
 
 
-def test_extract_without_key_still_errors_when_docs_present(
+def test_extract_without_key_defers_semantic_work_when_docs_present(
     monkeypatch, tmp_path, capsys
 ):
-    """Key requirement still fires when semantic work is needed.
-
-    A corpus with a Markdown doc needs LLM semantic extraction, so a keyless
-    extract must exit 1 with clear guidance (#1122).
-    """
+    """A keyless mixed extraction keeps the structural graph and queues semantics."""
     corpus = _make_corpus(tmp_path)  # includes a Markdown doc
     out_dir = tmp_path / "out"
     _clear_backend_keys(monkeypatch)
@@ -847,13 +868,11 @@ def test_extract_without_key_still_errors_when_docs_present(
         ["graphify", "extract", str(corpus), "--out", str(out_dir)],
     )
 
-    with pytest.raises(SystemExit) as exc_info:
-        mainmod.main()
-    assert exc_info.value.code == 1
-    err = capsys.readouterr().err
-    assert "no LLM API key found" in err
-    assert "code-only corpus needs no key" in err
-    assert not (out_dir / "graphify-out" / "graph.json").exists()
+    mainmod.main()
+    captured = capsys.readouterr()
+    assert "semantic extraction deferred" in captured.out
+    assert (out_dir / "graphify-out" / "graph.json").exists()
+    assert list((out_dir / "graphify-out" / "semantic-jobs").glob("*/request.json"))
 
 
 def test_extract_timing_flag_emits_stage_timings(monkeypatch, tmp_path, capsys):

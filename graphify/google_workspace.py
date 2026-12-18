@@ -20,6 +20,7 @@ from typing import Callable, Any
 
 
 GOOGLE_WORKSPACE_EXTENSIONS = {".gdoc", ".gsheet", ".gslides"}
+_MAX_SHORTCUT_BYTES = 2_000_000
 
 
 def google_workspace_enabled(value: str | None = None) -> bool:
@@ -29,7 +30,31 @@ def google_workspace_enabled(value: str | None = None) -> bool:
 
 
 def _safe_yaml_str(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+    """Escape a value for a YAML double-quoted scalar."""
+    out: list[str] = []
+    for ch in str(value):
+        cp = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\0":
+            out.append("\\0")
+        elif cp == 0x2028:
+            out.append("\\L")
+        elif cp == 0x2029:
+            out.append("\\P")
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _extract_file_id_from_url(url: str) -> str | None:
@@ -63,9 +88,13 @@ def _extract_resource_key(url: str, data: dict[str, Any]) -> str | None:
 def read_google_shortcut(path: Path) -> dict[str, str | None]:
     """Read a .gdoc/.gsheet/.gslides shortcut and return export metadata."""
     try:
+        if path.stat().st_size > _MAX_SHORTCUT_BYTES:
+            raise RuntimeError(f"shortcut exceeds {_MAX_SHORTCUT_BYTES} bytes")
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise RuntimeError(f"could not read Google Workspace shortcut {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Google Workspace shortcut {path} must contain a JSON object")
 
     url = str(data.get("url") or "")
     file_id = (

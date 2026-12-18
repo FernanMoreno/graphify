@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "graphify": {
+      "command": "graphify-mcp",
+      "args": ["/absolute/path/to/graphify-out/graph.json"]
+    }
+  }
+}

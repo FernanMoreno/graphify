@@ -35,6 +35,7 @@ PACKAGE_MANIFEST_NAMES: dict[str, str] = {
 }
 
 _MAX_MANIFEST_BYTES = 2_000_000  # 2 MB cap — manifests are small; this rejects junk
+_UNSAFE_XML_DECLARATION = re.compile(r"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 
 
 def is_package_manifest_path(path: Path) -> bool:
@@ -63,10 +64,13 @@ def extract_package_manifest(path: Path) -> dict[str, Any]:
         info = _PARSERS[eco](text)
     except Exception as exc:  # noqa: BLE001 — a malformed manifest must not abort extraction
         return {"nodes": [], "edges": [], "error": f"manifest parse error: {exc}"}
-    if not info or not info.get("name"):
+    if not isinstance(info, dict):
+        return {"nodes": [], "edges": []}
+    name = info.get("name")
+    if not isinstance(name, str) or not name.strip():
         return {"nodes": [], "edges": []}
 
-    name = info["name"]
+    name = name.strip()
     str_path = str(path)
     pkg_nid = _pkg_id(name)
     node: dict[str, Any] = {
@@ -269,8 +273,14 @@ def _parse_gomod(text: str) -> dict | None:
 
 
 def _parse_pom(text: str) -> dict | None:
+    # ElementTree expands internal entities before returning the tree.  A
+    # crafted POM can therefore turn a small manifest into a large allocation
+    # (and can also inject the expanded value into the package id).  POM files
+    # do not need DTDs or entity declarations, so reject them before parsing.
+    if _UNSAFE_XML_DECLARATION.search(text):
+        raise ValueError("refusing XML with DOCTYPE/ENTITY declaration")
     # Drop the default namespace so findtext/findall don't need the {uri} prefix.
-    text = re.sub(r'\sxmlns="[^"]*"', '', text, count=1)
+    text = re.sub(r'''\sxmlns=(?:"[^"]*"|'[^']*')''', '', text, count=1)
     root = ET.fromstring(text)
     aid = root.findtext("artifactId")
     gid = root.findtext("groupId")

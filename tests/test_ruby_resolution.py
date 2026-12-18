@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from graphify.extract import extract, extract_ruby
+from tests.helpers import labels_by_id_from_nodes as _labels
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────
@@ -37,10 +38,6 @@ def _find_raw_call(result: dict, callee: str) -> dict | None:
         if rc.get("callee") == callee:
             return rc
     return None
-
-
-def _labels(nodes: list[dict]) -> dict[str, str]:
-    return {n["id"]: str(n.get("label", "")) for n in nodes}
 
 
 def _has_call_edge(graph: dict, src_label_sub: str, tgt_label_sub: str) -> dict | None:

@@ -7,6 +7,7 @@ import unicodedata
 
 from pathlib import Path
 from graphify.extractors.base import _file_stem, _make_id
+from graphify.extractors.context import active_scan_root
 from graphify.security import sanitize_metadata
 
 
@@ -115,8 +116,7 @@ def _active_scan_root() -> "Path | None":
     XAML-era name; a direct extract_markdown() call has no root and the
     fallback stays off.
     """
-    import graphify.extract as _extract
-    return getattr(_extract, "_XAML_ACTIVE_EXTRACT_ROOT", None)
+    return active_scan_root()
 
 
 def _nfc(s: str) -> str:

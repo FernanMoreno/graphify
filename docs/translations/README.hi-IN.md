@@ -112,6 +112,9 @@ pip install graphifyy && graphify install
 graphify hook install              # Git hooks इंस्टॉल करें
 graphify update ./src              # कोड फ़ाइलें पुनः निकालें, LLM की जरूरत नहीं
 graphify watch ./src               # स्वचालित ग्राफ अपडेट
+graphify watch ./src --ui                          # ब्राउज़र के स्वतः रीलोड के साथ ग्राफ को लोकल HTTP पर सर्व करें
+graphify watch ./src --ui --port 3000               # कस्टम पोर्ट (डिफ़ॉल्ट 8000)
+graphify watch ./src --ui --no-open                 # ब्राउज़र अपने आप न खोलें
 ```
 
 ## आपको क्या मिलता है

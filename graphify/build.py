@@ -33,6 +33,11 @@ from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
 from .validate import validate_extraction
+from .graph_schema import (
+    coerce_hyperedge_member_refs as _coerce_hyperedge_member_refs,
+    coerce_id as _coerce_id,
+    is_hashable as _hashable,
+)
 
 
 # Deterministic (AST) extractors emit source_location "L<line>"; the semantic
@@ -108,48 +113,6 @@ _FILE_TYPE_SYNONYMS = {
 # those aliases into `nodes` at ingest so every downstream consumer reads one
 # canonical key — mirroring the `from`/`to` edge-endpoint tolerance below.
 _HE_MEMBER_ALIASES = ("members", "node_ids")
-
-
-def _coerce_hyperedge_member_refs(he: dict, members: list) -> list:
-    """Coerce a hyperedge member list to hashable scalar ids, deduped in order.
-
-    LLM/subagent drift sometimes emits a member as an object (``{"id": "a_ts"}``)
-    instead of a bare id string. Left uncoerced, the dict member is unhashable,
-    so the semantic-rekey pass's ``_rekey.get(n, n)`` raised ``TypeError`` and
-    aborted the whole merge — destroying a completed extraction (#2486). Object
-    members collapse to their non-empty ``id`` (numeric ids str-coerced via
-    ``_coerce_id``, matching #2326); members with no usable id are dropped with
-    a stderr WARNING naming the hyperedge, never a crash. Hashable scalar refs
-    pass through unchanged. A hyperedge that loses every member this way falls
-    to the existing no-valid-members drop-with-warning in ``build_from_json``.
-    """
-    seen: set = set()
-    coerced: list = []
-    for ref in members:
-        if isinstance(ref, dict):
-            inner = _coerce_id(ref.get("id"))
-            if inner in (None, "") or not _hashable(inner):
-                print(
-                    f"[graphify] WARNING: hyperedge "
-                    f"'{he.get('id', '?')}' has a member object with no usable "
-                    f"'id' ({ref!r}); dropping that member.",
-                    file=sys.stderr,
-                )
-                continue
-            ref = inner
-        elif not _hashable(ref):
-            print(
-                f"[graphify] WARNING: hyperedge "
-                f"'{he.get('id', '?')}' has an unusable member reference "
-                f"{ref!r}; dropping that member.",
-                file=sys.stderr,
-            )
-            continue
-        if ref in seen:
-            continue
-        seen.add(ref)
-        coerced.append(ref)
-    return coerced
 
 
 def _normalize_hyperedge_members(he: object) -> None:
@@ -229,27 +192,6 @@ def _fold_edge_aliases(edge: dict) -> None:
         edge["confidence"] = "INFERRED"
     if not edge.get("confidence") and edge.get("confidence_score") is not None:
         edge["confidence"] = "INFERRED"
-
-
-def _coerce_id(value: object) -> object:
-    """Return a str for a numeric id, else the value unchanged.
-
-    ``bool`` is excluded despite subclassing ``int``: an id of ``True`` is not a
-    number the model meant to name a node, and ``"True"`` would invent a label.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return value
-    return str(value)
-
-
-def _hashable(value: object) -> bool:
-    """True when value can be a dict key / set member (same probe as the
-    inline ``try: hash(m)`` in build_from_json's hyperedge revalidation)."""
-    try:
-        hash(value)
-    except TypeError:
-        return False
-    return True
 
 
 def _coerce_non_string_ids(extraction: dict) -> None:
@@ -795,6 +737,389 @@ def _doc_twin_remap(nodes: list) -> dict[str, str]:
     return remap
 
 
+def _merge_ast_llm_ghosts(G, node_set: set[str]) -> dict[str, str]:
+    """Two-pass AST/LLM ghost-node merge (#1145 extended). Mutates G and
+    node_set in place (removes ghost nodes); returns the ghost-id remap.
+    """
+    # #1145 (extended): merge LLM ghost-duplicate nodes into AST canonical nodes.
+    # Original bug: AST uses parent-qualified IDs (mingpt_bpe_get_pairs) while LLM
+    # uses bare-stem IDs (bpe_get_pairs) — different IDs, same symbol.
+    # Original fix only caught LLM nodes with source_location=None; LLM now
+    # populates source_location, so those ghosts survived. Extended fix: use
+    # _origin=="ast" as the canonical signal. AST nodes always win; any non-AST
+    # node sharing (basename, label) with an AST node is a ghost.
+    _loc_nodes: dict[tuple[str, str], str] = {}   # (source_file, label) -> canonical node id
+    _loc_collisions: set[tuple[str, str]] = set()  # keys shared by 2+ AST nodes
+    _noloc_nodes: dict[tuple[str, str], str] = {}  # (source_file, label) -> ghost node id
+
+    # Pass 1: collect canonical nodes — AST-origin nodes take precedence over LLM nodes.
+    # When 2+ AST nodes share a key (same-named symbols in same-named files across
+    # directories, e.g. render in two index.ts), the key is ambiguous: merging a
+    # ghost would pick an arbitrary winner via set-iteration order (#1257). Track
+    # those keys so Pass 2 skips them — same conservatism as
+    # _rewire_unique_stub_nodes, which only merges when exactly one real def exists.
+    # Iterate in a deterministic (sorted) order, not set-iteration order, so the
+    # canonical winner and the ambiguity decisions below don't flip run-to-run
+    # with CPython's per-process string-hash seed (#1753) — the same reason the
+    # edge-iteration loop further down sorts on purpose.
+    for nid in sorted(node_set):
+        attrs = G.nodes[nid]
+        label = str(attrs.get("label", "")).strip()
+        sf = str(attrs.get("source_file", ""))
+        if not label or not sf:
+            continue
+        # Strict _origin check on purpose — NOT _is_ast_tier (#2334): existing
+        # graph items are backfilled with _origin at load time, so inside a
+        # build the only unstamped items are fresh SEMANTIC chunks (extract()
+        # always stamps AST output). Those may carry drifted 'L<line>'
+        # source_locations (the very ghosts #1145-extended collapses), and the
+        # shape fallback would misread them as AST — turning two same-file LLM
+        # duplicates into a fake AST/AST collision that blocks their merge.
+        is_ast = attrs.get("_origin") == "ast"
+        if attrs.get("source_location") or is_ast:
+            # Key on the FULL normalized source_file, not the bare basename
+            # (#2068): the AST/LLM ghost twins of #1145 always share the same
+            # source_file (different ids, same file), so full-path keying still
+            # collapses them, while unrelated same-basename nodes in DIFFERENT
+            # directories (docs/a/index.md vs docs/b/index.md) now get distinct
+            # keys and are never falsely merged. This subsumes the #1753/#1257
+            # cross-file ambiguity guard, which is why the non-AST branch below
+            # no longer needs it.
+            key = (sf, label)
+            if is_ast:
+                # Two AST nodes on the same key (same file, same label) is an
+                # ambiguous collision.
+                if key in _loc_nodes and G.nodes[_loc_nodes[key]].get("_origin") == "ast":
+                    _loc_collisions.add(key)
+                # AST-origin nodes always overwrite a prior non-AST entry.
+                _loc_nodes[key] = nid
+            else:
+                # First non-AST node for this (file, label) wins as canonical; a
+                # later same-key node is a genuine same-file duplicate and still
+                # collapses in Pass 2.
+                _loc_nodes.setdefault(key, nid)
+
+    # Pass 2: find ghosts — non-AST nodes that have an AST canonical twin.
+    for nid in sorted(node_set):
+        attrs = G.nodes[nid]
+        if attrs.get("_origin") == "ast":
+            continue  # AST nodes are never ghosts (strict check — see Pass 1)
+        label = str(attrs.get("label", "")).strip()
+        sf = str(attrs.get("source_file", ""))
+        if not label or not sf:
+            continue
+        key = (sf, label)
+        if key in _loc_collisions:
+            continue  # ambiguous key: no safe canonical winner, leave ghost intact
+        if key in _loc_nodes and _loc_nodes[key] != nid:
+            _noloc_nodes[key] = nid
+    # For every ghost that has an AST counterpart, record a remap.
+    _ghost_remap: dict[str, str] = {}  # ghost_id -> canonical_id
+    for key, sem_id in _noloc_nodes.items():
+        ast_id = _loc_nodes.get(key)
+        if ast_id is not None:
+            _ghost_remap[sem_id] = ast_id
+    # Remove ghost nodes from the graph; edges will be re-pointed via norm_to_id.
+    for ghost_id in _ghost_remap:
+        G.remove_node(ghost_id)
+        node_set.discard(ghost_id)
+
+    return _ghost_remap
+
+
+def _build_norm_to_id_index(
+    G, node_set: set[str], _ghost_remap: dict[str, str],
+) -> dict[str, str]:
+    """Normalized-id index (case/punctuation-tolerant matching) plus the
+    ghost-id and legacy pre-migration alias entries. Read-only over G/node_set.
+    """
+    # Normalized ID map: lets edges survive when the LLM generates IDs with
+    # slightly different casing or punctuation than the AST extractor.
+    # e.g. "Session_ValidateToken" maps to "session_validatetoken".
+    norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
+    # Also map ghost IDs to their canonical AST replacements.
+    for ghost_id, canonical_id in _ghost_remap.items():
+        norm_to_id[_normalize_id(ghost_id)] = canonical_id
+        norm_to_id[ghost_id] = canonical_id
+    # Pre-migration alias index (#1504): register each canonical node's OLD-stem id
+    # forms as aliases so a stale-id edge endpoint coming from an un-re-keyed
+    # fragment (e.g. an incremental update whose fragment references a symbol in a
+    # file that was NOT re-extracted) still resolves to the migrated node instead
+    # of dangling. Only fills gaps — never overrides a real node id.
+    #
+    # The old-stem form drops the extension and (for the file node itself) every
+    # directory but the immediate parent, so it collapses easily: "ping.h" and
+    # "ping.php" in different directories both alias to bare "ping". Collecting
+    # every candidate for an alias BEFORE committing any of them — and only
+    # committing when exactly one candidate claims it — keeps this a precise
+    # re-keying aid instead of a silent cross-file (and cross-language) merge.
+    # Without this, a dangling edge to a bare, deliberately-unscoped fallback id
+    # (e.g. the C/C++ extractor's last-resort target for an #include it couldn't
+    # resolve to a real path) could ride this alias onto whichever unrelated
+    # same-stem file happened to be inserted first into ``node_set`` — a Python
+    # set, so "first" is hash-order, not anything meaningful.
+    #
+    # A file node's OWN id is not always a clean ``new_stem`` prefix: when a
+    # same-directory ``.h``/``.cpp`` pair collides on their shared pre-extension
+    # id, _disambiguate_colliding_node_ids salts both apart into ids like
+    # ``tools_aolserver_utility_h_tools_aolserver_utility`` — which no longer
+    # string-prefixes cleanly for the suffix math below. Detecting "this IS the
+    # file node" by label (every file node's label is its own basename,
+    # regardless of id mangling) instead of by id shape keeps a salted file node
+    # in the alias competition, so a genuine collision (a C header AND an
+    # unrelated same-named PHP script) is still caught as ambiguous instead of
+    # the header silently dropping out of the race and leaving the PHP file as
+    # the lone (wrong) "unambiguous" winner.
+    from graphify.extractors.base import _file_stem as _fs
+    _alias_candidates: dict[str, set[str]] = {}
+    for nid in node_set:
+        attrs = G.nodes[nid]
+        sf = attrs.get("source_file")
+        if not sf:
+            continue
+        rel = Path(str(sf))
+        if _is_abs(str(sf)):
+            continue
+        new_stem = make_id(_fs(rel))
+        if str(attrs.get("label", "")) == rel.name:
+            suffix = ""  # this node IS the file, whatever its (possibly salted) id
+        else:
+            suffix = ""
+            if _normalize_id(nid).startswith(new_stem):
+                suffix = _normalize_id(nid)[len(new_stem):]  # leading "_entity" or ""
+        for old_stem in _old_file_stems(rel):
+            if old_stem == new_stem:
+                continue
+            alias = old_stem + suffix
+            _alias_candidates.setdefault(_normalize_id(alias), set()).add(nid)
+            _alias_candidates.setdefault(alias, set()).add(nid)
+    for alias_key, candidates in _alias_candidates.items():
+        if len(candidates) == 1:
+            norm_to_id.setdefault(alias_key, next(iter(candidates)))
+    return norm_to_id
+
+
+def _add_edges_to_graph(
+    G, extraction: dict, node_set: set[str], norm_to_id: dict[str, str], _root,
+) -> None:
+    """Remap, sanitize, filter, and add edges to G in deterministic order."""
+    # Iterate edges in a deterministic order. The graph is undirected and stores
+    # direction in _src/_tgt; when two edges collapse onto the same node pair the
+    # last write wins, so an unstable iteration order flips _src/_tgt run-to-run
+    # and makes the serialized graph churn. Sorting fixes the last-write outcome.
+    for edge in sorted(
+        extraction.get("edges", []),
+        key=lambda e: (
+            str(e.get("source", e.get("from", ""))),
+            str(e.get("target", e.get("to", ""))),
+            str(e.get("relation", "")),
+        ),
+    ):
+        if "source" not in edge and "from" in edge:
+            edge["source"] = edge["from"]
+        if "target" not in edge and "to" in edge:
+            edge["target"] = edge["to"]
+        if "source" not in edge or "target" not in edge:
+            continue
+        src, tgt = edge["source"], edge["target"]
+        # Skip edges with non-hashable endpoints (e.g. a list emitted by a buggy
+        # LLM extraction) so the `not in node_set` membership test below never
+        # raises TypeError: unhashable type. The validator already reported these.
+        try:
+            hash(src)
+            hash(tgt)
+        except TypeError:
+            print(
+                f"[graphify] WARNING: skipping edge with non-hashable endpoint "
+                f"(source={src!r}, target={tgt!r}).",
+                file=sys.stderr,
+            )
+            continue
+        # Remap mismatched IDs via normalization before dropping the edge.
+        if src not in node_set:
+            src = norm_to_id.get(_normalize_id(src), src)
+        if tgt not in node_set:
+            tgt = norm_to_id.get(_normalize_id(tgt), tgt)
+        if src not in node_set or tgt not in node_set:
+            continue  # skip edges to external/stdlib nodes - expected, not an error
+        # `target_file` is a transient import-disambiguation salt hint (#1814)
+        # with no downstream reader; it holds an absolute path, so it must never
+        # be persisted. Disambiguation already pops it off fresh extractions —
+        # dropping it here as well keeps a pre-fix graph's stale absolute hint
+        # from surviving an incremental build_merge, which re-serializes base
+        # edges through here without re-running disambiguation.
+        # `local_alias` is the same shape of transient hint (#2082): it exists only
+        # for the module arm of _resolve_python_member_calls to match an aliased
+        # import receiver, and extract() already drops it once that pass has run.
+        # Dropping it here too covers a stale pre-fix graph re-serialized through
+        # an incremental build_merge, same rationale as target_file above.
+        # Sanitize numeric edge fields (#1960): an explicit ``"weight": null`` in
+        # the extraction JSON survives ``.get("weight", 1.0)`` (the key is present,
+        # so the default never applies) and reaches Louvain/Leiden as None,
+        # crashing modularity arithmetic with a TypeError (graspologic's Leiden
+        # even panics on NaN). Coerce to float and fall back to the schema default
+        # of 1.0 for anything the clustering backends reject — None, non-numeric
+        # strings, NaN/inf, negatives — while numeric strings coerce cleanly.
+        # Repair (not drop) the key so graph.json round-trips a clean value and a
+        # cluster-only/--update reload never re-ingests the null.
+        attrs = {k: v for k, v in edge.items() if k not in ("source", "target", "target_file", "local_alias")}
+        for _num_key in ("weight", "confidence_score"):
+            if _num_key in attrs:
+                try:
+                    _num_val = float(attrs[_num_key])
+                except (TypeError, ValueError):
+                    _num_val = 1.0
+                if not math.isfinite(_num_val) or _num_val < 0:
+                    _num_val = 1.0
+                attrs[_num_key] = _num_val
+        # Backfill source_file from the endpoint nodes (every node carries one).
+        # Semantic/LLM edges occasionally omit it, which downstream validation
+        # flags and leaves query results with no file reference (#1279).
+        if not attrs.get("source_file"):
+            attrs["source_file"] = (
+                G.nodes[src].get("source_file")
+                or G.nodes[tgt].get("source_file")
+                or ""
+            )
+        if "source_file" in attrs:
+            attrs["source_file"] = _norm_source_file(attrs["source_file"], _root)
+        # Drop cross-language phantom edges — the same short names (render, parse,
+        # time, ...) recur across language boundaries, so an unresolved target can
+        # bind to a same-named node in another language. The extraction spec forbids
+        # this for `calls`; it is equally invalid for `imports`/`references` (a
+        # Python `import time` must not bind to a `time.ts`, #1749).
+        _edge_rel = attrs.get("relation")
+        if _edge_rel in ("calls", "imports", "imports_from", "references"):
+            src_ext = Path(G.nodes[src].get("source_file") or "").suffix.lower()
+            tgt_ext = Path(G.nodes[tgt].get("source_file") or "").suffix.lower()
+            src_fam = _EDGE_LANG_FAMILY.get(src_ext)
+            tgt_fam = _EDGE_LANG_FAMILY.get(tgt_ext)
+            if _edge_rel == "calls":
+                # Unchanged #1547/#1556 behavior: only INFERRED calls, and drop as
+                # soon as either family differs (an unknown ext counts as different).
+                if (
+                    attrs.get("confidence") == "INFERRED"
+                    and src_ext and tgt_ext and src_fam != tgt_fam
+                ):
+                    continue
+            else:
+                # imports/references: drop only when BOTH endpoints are known code
+                # languages of different families, so a config->code reference
+                # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
+                if src_fam is not None and tgt_fam is not None and src_fam != tgt_fam:
+                    continue
+        # A file-level import or re-export cannot carry useful connectivity when
+        # both endpoints resolve to the same node.  This most often happens when
+        # the target is an unresolved bare module name (``builtins``, ``poseidon``)
+        # that the legacy-ID alias index above mistakes for the importing file's
+        # own old stem.  It also covers a nested module importing its parent file:
+        # at file-node granularity that relationship necessarily collapses.  Keep
+        # other self-edges, notably recursive ``calls``, because those are real
+        # program structure rather than import-resolution artifacts.
+        if src == tgt and _edge_rel in ("imports", "imports_from", "re_exports"):
+            continue
+        # Preserve original edge direction - undirected graphs lose it otherwise,
+        # causing display functions to show edges backwards.
+        attrs["_src"] = src
+        attrs["_tgt"] = tgt
+        # When the graph is undirected and the same node pair appears twice with
+        # the same relation but opposite directions (e.g. a `calls` b and b `calls` a),
+        # nx.Graph collapses them into one edge. The deterministic sort above means
+        # the lexicographically-later direction would systematically overwrite the
+        # earlier one's _src/_tgt, silently flipping the surviving edge's caller
+        # and callee. First-seen direction wins instead — drop the redundant
+        # reverse-direction duplicate so the original direction is preserved (#1061).
+        if not G.is_directed() and G.has_edge(src, tgt):
+            existing = edge_data(G, src, tgt)
+            if existing.get("relation") == attrs.get("relation") and (
+                existing.get("_src") == tgt and existing.get("_tgt") == src
+            ):
+                continue
+        # A pair that already carries a SPECIFIC relation must not be downgraded
+        # to a generic one. Only one edge survives per pair here, and the sort
+        # above orders same-pair edges by relation name, so "last write wins"
+        # resolved the winner alphabetically — which put `references` after
+        # `calls` and `uses` after everything. On graphify's own corpus that
+        # rewrote all 144 pairs where the extraction found both `calls` and
+        # `references` into plain `references`, and callflow's relation filter
+        # does not include `references`, so those call sites left the call graph
+        # entirely. Alphabetical order carries no meaning; keeping the specific
+        # fact does. The reverse (specific arriving after generic) still
+        # overwrites, so the outcome no longer depends on edge order at all.
+        if G.has_edge(src, tgt):
+            existing_rel = edge_data(G, src, tgt).get("relation")
+            if (
+                attrs.get("relation") in _GENERIC_RELATIONS
+                and existing_rel is not None
+                and existing_rel not in _GENERIC_RELATIONS
+            ):
+                continue
+        G.add_edge(src, tgt, **attrs)
+
+
+def _attach_hyperedges(
+    G, extraction: dict, node_set: set[str], norm_to_id: dict[str, str], _root,
+) -> None:
+    """Validate hyperedge members against the built node set and attach
+    surviving hyperedges to G.graph["hyperedges"].
+    """
+    hyperedges = extraction.get("hyperedges", [])
+    if hyperedges:
+        # Relativize hyperedge source_file the same way nodes and edges are
+        # (above), so to_json — which has no root and writes G.graph["hyperedges"]
+        # verbatim — never leaks an absolute path from a semantic subagent (#1418).
+        kept_hyperedges = []
+        for he in hyperedges:
+            if isinstance(he, dict) and he.get("source_file"):
+                he["source_file"] = _norm_source_file(he["source_file"], _root)
+            # Validate members against the built node set (#1916): a hyperedge
+            # member absent from the graph used to be copied into
+            # G.graph["hyperedges"] verbatim and reach graph.json dangling,
+            # even from a live (non-cache) extraction. Mirror the pairwise-edge
+            # handling above: remap mismatched ids via normalization first,
+            # then drop members that still don't resolve; drop the hyperedge
+            # itself when no valid member remains (single-member hyperedges
+            # are legal in this codebase, e.g. a per-file flow, so we prune
+            # rather than require two survivors).
+            if isinstance(he, dict) and isinstance(he.get("nodes"), list):
+                valid_members = []
+                for m in he["nodes"]:
+                    try:
+                        hash(m)
+                    except TypeError:
+                        continue
+                    if m not in node_set and isinstance(m, str):
+                        m = norm_to_id.get(_normalize_id(m), m)
+                    if m in node_set:
+                        valid_members.append(m)
+                if not valid_members:
+                    print(
+                        f"[graphify] WARNING: dropping hyperedge "
+                        f"{he.get('id', '?')!r} — none of its members "
+                        f"{he.get('nodes')!r} match built nodes.",
+                        file=sys.stderr,
+                    )
+                    continue
+                if valid_members != he["nodes"]:
+                    he["nodes"] = valid_members
+            kept_hyperedges.append(he)
+        if kept_hyperedges:
+            G.graph["hyperedges"] = kept_hyperedges
+        else:
+            # Full wipeout (#2485): every incoming hyperedge failed member
+            # revalidation. Store an EXPLICIT empty list — distinct from
+            # "this graph never carried hyperedge metadata" — and say loudly
+            # that the persisted set is about to be emptied, so the per-edge
+            # warnings above can't scroll past unnoticed.
+            G.graph["hyperedges"] = []
+            print(
+                f"[graphify] WARNING: all {len(hyperedges)} hyperedge(s) were "
+                f"dropped by member revalidation; graph.json's hyperedge set "
+                f"will be emptied on the next export.",
+                file=sys.stderr,
+            )
+
+
 def build_from_json(extraction: dict, *, directed: bool = False, root: str | Path | None = None) -> nx.Graph:
     """Build a NetworkX graph from an extraction dict.
 
@@ -976,359 +1301,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         G.add_node(node["id"], **{k: v for k, v in node.items() if k != "id"})
     node_set = set(G.nodes())
 
-    # #1145 (extended): merge LLM ghost-duplicate nodes into AST canonical nodes.
-    # Original bug: AST uses parent-qualified IDs (mingpt_bpe_get_pairs) while LLM
-    # uses bare-stem IDs (bpe_get_pairs) — different IDs, same symbol.
-    # Original fix only caught LLM nodes with source_location=None; LLM now
-    # populates source_location, so those ghosts survived. Extended fix: use
-    # _origin=="ast" as the canonical signal. AST nodes always win; any non-AST
-    # node sharing (basename, label) with an AST node is a ghost.
-    _loc_nodes: dict[tuple[str, str], str] = {}   # (source_file, label) -> canonical node id
-    _loc_collisions: set[tuple[str, str]] = set()  # keys shared by 2+ AST nodes
-    _noloc_nodes: dict[tuple[str, str], str] = {}  # (source_file, label) -> ghost node id
-
-    # Pass 1: collect canonical nodes — AST-origin nodes take precedence over LLM nodes.
-    # When 2+ AST nodes share a key (same-named symbols in same-named files across
-    # directories, e.g. render in two index.ts), the key is ambiguous: merging a
-    # ghost would pick an arbitrary winner via set-iteration order (#1257). Track
-    # those keys so Pass 2 skips them — same conservatism as
-    # _rewire_unique_stub_nodes, which only merges when exactly one real def exists.
-    # Iterate in a deterministic (sorted) order, not set-iteration order, so the
-    # canonical winner and the ambiguity decisions below don't flip run-to-run
-    # with CPython's per-process string-hash seed (#1753) — the same reason the
-    # edge-iteration loop further down sorts on purpose.
-    for nid in sorted(node_set):
-        attrs = G.nodes[nid]
-        label = str(attrs.get("label", "")).strip()
-        sf = str(attrs.get("source_file", ""))
-        if not label or not sf:
-            continue
-        # Strict _origin check on purpose — NOT _is_ast_tier (#2334): existing
-        # graph items are backfilled with _origin at load time, so inside a
-        # build the only unstamped items are fresh SEMANTIC chunks (extract()
-        # always stamps AST output). Those may carry drifted 'L<line>'
-        # source_locations (the very ghosts #1145-extended collapses), and the
-        # shape fallback would misread them as AST — turning two same-file LLM
-        # duplicates into a fake AST/AST collision that blocks their merge.
-        is_ast = attrs.get("_origin") == "ast"
-        if attrs.get("source_location") or is_ast:
-            # Key on the FULL normalized source_file, not the bare basename
-            # (#2068): the AST/LLM ghost twins of #1145 always share the same
-            # source_file (different ids, same file), so full-path keying still
-            # collapses them, while unrelated same-basename nodes in DIFFERENT
-            # directories (docs/a/index.md vs docs/b/index.md) now get distinct
-            # keys and are never falsely merged. This subsumes the #1753/#1257
-            # cross-file ambiguity guard, which is why the non-AST branch below
-            # no longer needs it.
-            key = (sf, label)
-            if is_ast:
-                # Two AST nodes on the same key (same file, same label) is an
-                # ambiguous collision.
-                if key in _loc_nodes and G.nodes[_loc_nodes[key]].get("_origin") == "ast":
-                    _loc_collisions.add(key)
-                # AST-origin nodes always overwrite a prior non-AST entry.
-                _loc_nodes[key] = nid
-            else:
-                # First non-AST node for this (file, label) wins as canonical; a
-                # later same-key node is a genuine same-file duplicate and still
-                # collapses in Pass 2.
-                _loc_nodes.setdefault(key, nid)
-
-    # Pass 2: find ghosts — non-AST nodes that have an AST canonical twin.
-    for nid in sorted(node_set):
-        attrs = G.nodes[nid]
-        if attrs.get("_origin") == "ast":
-            continue  # AST nodes are never ghosts (strict check — see Pass 1)
-        label = str(attrs.get("label", "")).strip()
-        sf = str(attrs.get("source_file", ""))
-        if not label or not sf:
-            continue
-        key = (sf, label)
-        if key in _loc_collisions:
-            continue  # ambiguous key: no safe canonical winner, leave ghost intact
-        if key in _loc_nodes and _loc_nodes[key] != nid:
-            _noloc_nodes[key] = nid
-    # For every ghost that has an AST counterpart, record a remap.
-    _ghost_remap: dict[str, str] = {}  # ghost_id -> canonical_id
-    for key, sem_id in _noloc_nodes.items():
-        ast_id = _loc_nodes.get(key)
-        if ast_id is not None:
-            _ghost_remap[sem_id] = ast_id
-    # Remove ghost nodes from the graph; edges will be re-pointed via norm_to_id.
-    for ghost_id in _ghost_remap:
-        G.remove_node(ghost_id)
-        node_set.discard(ghost_id)
-
-    # Normalized ID map: lets edges survive when the LLM generates IDs with
-    # slightly different casing or punctuation than the AST extractor.
-    # e.g. "Session_ValidateToken" maps to "session_validatetoken".
-    norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
-    # Also map ghost IDs to their canonical AST replacements.
-    for ghost_id, canonical_id in _ghost_remap.items():
-        norm_to_id[_normalize_id(ghost_id)] = canonical_id
-        norm_to_id[ghost_id] = canonical_id
-    # Pre-migration alias index (#1504): register each canonical node's OLD-stem id
-    # forms as aliases so a stale-id edge endpoint coming from an un-re-keyed
-    # fragment (e.g. an incremental update whose fragment references a symbol in a
-    # file that was NOT re-extracted) still resolves to the migrated node instead
-    # of dangling. Only fills gaps — never overrides a real node id.
-    #
-    # The old-stem form drops the extension and (for the file node itself) every
-    # directory but the immediate parent, so it collapses easily: "ping.h" and
-    # "ping.php" in different directories both alias to bare "ping". Collecting
-    # every candidate for an alias BEFORE committing any of them — and only
-    # committing when exactly one candidate claims it — keeps this a precise
-    # re-keying aid instead of a silent cross-file (and cross-language) merge.
-    # Without this, a dangling edge to a bare, deliberately-unscoped fallback id
-    # (e.g. the C/C++ extractor's last-resort target for an #include it couldn't
-    # resolve to a real path) could ride this alias onto whichever unrelated
-    # same-stem file happened to be inserted first into ``node_set`` — a Python
-    # set, so "first" is hash-order, not anything meaningful.
-    #
-    # A file node's OWN id is not always a clean ``new_stem`` prefix: when a
-    # same-directory ``.h``/``.cpp`` pair collides on their shared pre-extension
-    # id, _disambiguate_colliding_node_ids salts both apart into ids like
-    # ``tools_aolserver_utility_h_tools_aolserver_utility`` — which no longer
-    # string-prefixes cleanly for the suffix math below. Detecting "this IS the
-    # file node" by label (every file node's label is its own basename,
-    # regardless of id mangling) instead of by id shape keeps a salted file node
-    # in the alias competition, so a genuine collision (a C header AND an
-    # unrelated same-named PHP script) is still caught as ambiguous instead of
-    # the header silently dropping out of the race and leaving the PHP file as
-    # the lone (wrong) "unambiguous" winner.
-    from graphify.extractors.base import _file_stem as _fs
-    _alias_candidates: dict[str, set[str]] = {}
-    for nid in node_set:
-        attrs = G.nodes[nid]
-        sf = attrs.get("source_file")
-        if not sf:
-            continue
-        rel = Path(str(sf))
-        if _is_abs(str(sf)):
-            continue
-        new_stem = make_id(_fs(rel))
-        if str(attrs.get("label", "")) == rel.name:
-            suffix = ""  # this node IS the file, whatever its (possibly salted) id
-        else:
-            suffix = ""
-            if _normalize_id(nid).startswith(new_stem):
-                suffix = _normalize_id(nid)[len(new_stem):]  # leading "_entity" or ""
-        for old_stem in _old_file_stems(rel):
-            if old_stem == new_stem:
-                continue
-            alias = old_stem + suffix
-            _alias_candidates.setdefault(_normalize_id(alias), set()).add(nid)
-            _alias_candidates.setdefault(alias, set()).add(nid)
-    for alias_key, candidates in _alias_candidates.items():
-        if len(candidates) == 1:
-            norm_to_id.setdefault(alias_key, next(iter(candidates)))
-    # Iterate edges in a deterministic order. The graph is undirected and stores
-    # direction in _src/_tgt; when two edges collapse onto the same node pair the
-    # last write wins, so an unstable iteration order flips _src/_tgt run-to-run
-    # and makes the serialized graph churn. Sorting fixes the last-write outcome.
-    for edge in sorted(
-        extraction.get("edges", []),
-        key=lambda e: (
-            str(e.get("source", e.get("from", ""))),
-            str(e.get("target", e.get("to", ""))),
-            str(e.get("relation", "")),
-        ),
-    ):
-        if "source" not in edge and "from" in edge:
-            edge["source"] = edge["from"]
-        if "target" not in edge and "to" in edge:
-            edge["target"] = edge["to"]
-        if "source" not in edge or "target" not in edge:
-            continue
-        src, tgt = edge["source"], edge["target"]
-        # Skip edges with non-hashable endpoints (e.g. a list emitted by a buggy
-        # LLM extraction) so the `not in node_set` membership test below never
-        # raises TypeError: unhashable type. The validator already reported these.
-        try:
-            hash(src)
-            hash(tgt)
-        except TypeError:
-            print(
-                f"[graphify] WARNING: skipping edge with non-hashable endpoint "
-                f"(source={src!r}, target={tgt!r}).",
-                file=sys.stderr,
-            )
-            continue
-        # Remap mismatched IDs via normalization before dropping the edge.
-        if src not in node_set:
-            src = norm_to_id.get(_normalize_id(src), src)
-        if tgt not in node_set:
-            tgt = norm_to_id.get(_normalize_id(tgt), tgt)
-        if src not in node_set or tgt not in node_set:
-            continue  # skip edges to external/stdlib nodes - expected, not an error
-        # `target_file` is a transient import-disambiguation salt hint (#1814)
-        # with no downstream reader; it holds an absolute path, so it must never
-        # be persisted. Disambiguation already pops it off fresh extractions —
-        # dropping it here as well keeps a pre-fix graph's stale absolute hint
-        # from surviving an incremental build_merge, which re-serializes base
-        # edges through here without re-running disambiguation.
-        # `local_alias` is the same shape of transient hint (#2082): it exists only
-        # for the module arm of _resolve_python_member_calls to match an aliased
-        # import receiver, and extract() already drops it once that pass has run.
-        # Dropping it here too covers a stale pre-fix graph re-serialized through
-        # an incremental build_merge, same rationale as target_file above.
-        # Sanitize numeric edge fields (#1960): an explicit ``"weight": null`` in
-        # the extraction JSON survives ``.get("weight", 1.0)`` (the key is present,
-        # so the default never applies) and reaches Louvain/Leiden as None,
-        # crashing modularity arithmetic with a TypeError (graspologic's Leiden
-        # even panics on NaN). Coerce to float and fall back to the schema default
-        # of 1.0 for anything the clustering backends reject — None, non-numeric
-        # strings, NaN/inf, negatives — while numeric strings coerce cleanly.
-        # Repair (not drop) the key so graph.json round-trips a clean value and a
-        # cluster-only/--update reload never re-ingests the null.
-        attrs = {k: v for k, v in edge.items() if k not in ("source", "target", "target_file", "local_alias")}
-        for _num_key in ("weight", "confidence_score"):
-            if _num_key in attrs:
-                try:
-                    _num_val = float(attrs[_num_key])
-                except (TypeError, ValueError):
-                    _num_val = 1.0
-                if not math.isfinite(_num_val) or _num_val < 0:
-                    _num_val = 1.0
-                attrs[_num_key] = _num_val
-        # Backfill source_file from the endpoint nodes (every node carries one).
-        # Semantic/LLM edges occasionally omit it, which downstream validation
-        # flags and leaves query results with no file reference (#1279).
-        if not attrs.get("source_file"):
-            attrs["source_file"] = (
-                G.nodes[src].get("source_file")
-                or G.nodes[tgt].get("source_file")
-                or ""
-            )
-        if "source_file" in attrs:
-            attrs["source_file"] = _norm_source_file(attrs["source_file"], _root)
-        # Drop cross-language phantom edges — the same short names (render, parse,
-        # time, ...) recur across language boundaries, so an unresolved target can
-        # bind to a same-named node in another language. The extraction spec forbids
-        # this for `calls`; it is equally invalid for `imports`/`references` (a
-        # Python `import time` must not bind to a `time.ts`, #1749).
-        _edge_rel = attrs.get("relation")
-        if _edge_rel in ("calls", "imports", "imports_from", "references"):
-            src_ext = Path(G.nodes[src].get("source_file") or "").suffix.lower()
-            tgt_ext = Path(G.nodes[tgt].get("source_file") or "").suffix.lower()
-            src_fam = _EDGE_LANG_FAMILY.get(src_ext)
-            tgt_fam = _EDGE_LANG_FAMILY.get(tgt_ext)
-            if _edge_rel == "calls":
-                # Unchanged #1547/#1556 behavior: only INFERRED calls, and drop as
-                # soon as either family differs (an unknown ext counts as different).
-                if (
-                    attrs.get("confidence") == "INFERRED"
-                    and src_ext and tgt_ext and src_fam != tgt_fam
-                ):
-                    continue
-            else:
-                # imports/references: drop only when BOTH endpoints are known code
-                # languages of different families, so a config->code reference
-                # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
-                if src_fam is not None and tgt_fam is not None and src_fam != tgt_fam:
-                    continue
-        # A file-level import or re-export cannot carry useful connectivity when
-        # both endpoints resolve to the same node.  This most often happens when
-        # the target is an unresolved bare module name (``builtins``, ``poseidon``)
-        # that the legacy-ID alias index above mistakes for the importing file's
-        # own old stem.  It also covers a nested module importing its parent file:
-        # at file-node granularity that relationship necessarily collapses.  Keep
-        # other self-edges, notably recursive ``calls``, because those are real
-        # program structure rather than import-resolution artifacts.
-        if src == tgt and _edge_rel in ("imports", "imports_from", "re_exports"):
-            continue
-        # Preserve original edge direction - undirected graphs lose it otherwise,
-        # causing display functions to show edges backwards.
-        attrs["_src"] = src
-        attrs["_tgt"] = tgt
-        # When the graph is undirected and the same node pair appears twice with
-        # the same relation but opposite directions (e.g. a `calls` b and b `calls` a),
-        # nx.Graph collapses them into one edge. The deterministic sort above means
-        # the lexicographically-later direction would systematically overwrite the
-        # earlier one's _src/_tgt, silently flipping the surviving edge's caller
-        # and callee. First-seen direction wins instead — drop the redundant
-        # reverse-direction duplicate so the original direction is preserved (#1061).
-        if not G.is_directed() and G.has_edge(src, tgt):
-            existing = edge_data(G, src, tgt)
-            if existing.get("relation") == attrs.get("relation") and (
-                existing.get("_src") == tgt and existing.get("_tgt") == src
-            ):
-                continue
-        # A pair that already carries a SPECIFIC relation must not be downgraded
-        # to a generic one. Only one edge survives per pair here, and the sort
-        # above orders same-pair edges by relation name, so "last write wins"
-        # resolved the winner alphabetically — which put `references` after
-        # `calls` and `uses` after everything. On graphify's own corpus that
-        # rewrote all 144 pairs where the extraction found both `calls` and
-        # `references` into plain `references`, and callflow's relation filter
-        # does not include `references`, so those call sites left the call graph
-        # entirely. Alphabetical order carries no meaning; keeping the specific
-        # fact does. The reverse (specific arriving after generic) still
-        # overwrites, so the outcome no longer depends on edge order at all.
-        if G.has_edge(src, tgt):
-            existing_rel = edge_data(G, src, tgt).get("relation")
-            if (
-                attrs.get("relation") in _GENERIC_RELATIONS
-                and existing_rel is not None
-                and existing_rel not in _GENERIC_RELATIONS
-            ):
-                continue
-        G.add_edge(src, tgt, **attrs)
-    hyperedges = extraction.get("hyperedges", [])
-    if hyperedges:
-        # Relativize hyperedge source_file the same way nodes and edges are
-        # (above), so to_json — which has no root and writes G.graph["hyperedges"]
-        # verbatim — never leaks an absolute path from a semantic subagent (#1418).
-        kept_hyperedges = []
-        for he in hyperedges:
-            if isinstance(he, dict) and he.get("source_file"):
-                he["source_file"] = _norm_source_file(he["source_file"], _root)
-            # Validate members against the built node set (#1916): a hyperedge
-            # member absent from the graph used to be copied into
-            # G.graph["hyperedges"] verbatim and reach graph.json dangling,
-            # even from a live (non-cache) extraction. Mirror the pairwise-edge
-            # handling above: remap mismatched ids via normalization first,
-            # then drop members that still don't resolve; drop the hyperedge
-            # itself when no valid member remains (single-member hyperedges
-            # are legal in this codebase, e.g. a per-file flow, so we prune
-            # rather than require two survivors).
-            if isinstance(he, dict) and isinstance(he.get("nodes"), list):
-                valid_members = []
-                for m in he["nodes"]:
-                    try:
-                        hash(m)
-                    except TypeError:
-                        continue
-                    if m not in node_set and isinstance(m, str):
-                        m = norm_to_id.get(_normalize_id(m), m)
-                    if m in node_set:
-                        valid_members.append(m)
-                if not valid_members:
-                    print(
-                        f"[graphify] WARNING: dropping hyperedge "
-                        f"{he.get('id', '?')!r} — none of its members "
-                        f"{he.get('nodes')!r} match built nodes.",
-                        file=sys.stderr,
-                    )
-                    continue
-                if valid_members != he["nodes"]:
-                    he["nodes"] = valid_members
-            kept_hyperedges.append(he)
-        if kept_hyperedges:
-            G.graph["hyperedges"] = kept_hyperedges
-        else:
-            # Full wipeout (#2485): every incoming hyperedge failed member
-            # revalidation. Store an EXPLICIT empty list — distinct from
-            # "this graph never carried hyperedge metadata" — and say loudly
-            # that the persisted set is about to be emptied, so the per-edge
-            # warnings above can't scroll past unnoticed.
-            G.graph["hyperedges"] = []
-            print(
-                f"[graphify] WARNING: all {len(hyperedges)} hyperedge(s) were "
-                f"dropped by member revalidation; graph.json's hyperedge set "
-                f"will be emptied on the next export.",
-                file=sys.stderr,
-            )
+    _ghost_remap = _merge_ast_llm_ghosts(G, node_set)
+    norm_to_id = _build_norm_to_id_index(G, node_set, _ghost_remap)
+    _add_edges_to_graph(G, extraction, node_set, norm_to_id, _root)
+    _attach_hyperedges(G, extraction, node_set, norm_to_id, _root)
     # Runs LAST, after the alias-competition above (which relies on file-node
     # labels still being bare basenames): give colliding-basename file nodes a
     # directory-qualified display label so lookup/discovery can disambiguate
@@ -1474,14 +1450,42 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     check_graph_file_size_cap(graph_path)
     try:
         data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeError, OSError) as exc:
         raise RuntimeError(
             f"Cannot read {graph_path} for incremental merge: {exc}. "
             "Delete the file and run a full rebuild."
         ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"Cannot read {graph_path} for incremental merge: root must be a JSON object. "
+            "Delete the file and run a full rebuild."
+        )
+    nodes_raw = data.get("nodes")
+    if not isinstance(nodes_raw, list) or any(not isinstance(item, dict) for item in nodes_raw):
+        raise RuntimeError(
+            f"Cannot read {graph_path} for incremental merge: 'nodes' must be a list of objects. "
+            "Delete the file and run a full rebuild."
+        )
     links_key = "links" if "links" in data else "edges"
-    nodes = list(data.get("nodes", []))
-    edges = list(data.get(links_key, []))
+    edges_raw = data.get(links_key)
+    if not isinstance(edges_raw, list) or any(
+        not isinstance(item, dict) or "source" not in item or "target" not in item
+        for item in edges_raw
+    ):
+        raise RuntimeError(
+            f"Cannot read {graph_path} for incremental merge: '{links_key}' must be a list "
+            "of edge objects with source/target. Delete the file and run a full rebuild."
+        )
+    hyperedges_raw = data.get("hyperedges", [])
+    if not isinstance(hyperedges_raw, list) or any(
+        not isinstance(item, dict) for item in hyperedges_raw
+    ):
+        raise RuntimeError(
+            f"Cannot read {graph_path} for incremental merge: 'hyperedges' must be a list "
+            "of objects. Delete the file and run a full rebuild."
+        )
+    nodes = list(nodes_raw)
+    edges = list(edges_raw)
     # Backfill tier provenance on legacy items (#2334): _origin is stamped at
     # extraction time only (extract.py for AST, and the semantic path never
     # stamps), so pre-0.9.16 graphs and externally-merged fragments carry
@@ -1497,7 +1501,7 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     return (
         nodes,
         edges,
-        list(data.get("hyperedges", [])),
+        list(hyperedges_raw),
         bool(data.get("directed", False)),
     )
 

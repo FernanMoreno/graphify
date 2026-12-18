@@ -11,10 +11,13 @@ from pathlib import Path
 import threading
 from typing import NamedTuple
 import networkx as nx
-from networkx.readwrite import json_graph
 from graphify.security import sanitize_label, check_graph_file_size_cap
 from graphify.build import edge_data, edge_datas
-from graphify.paths import default_graph_json as _default_graph_json
+from graphify.paths import (
+    default_graph_json as _default_graph_json,
+    load_node_link_graph,
+    normalize_graph_node_ids,
+)
 
 try:
     import jieba as _jieba  # type: ignore[import-untyped]
@@ -42,8 +45,14 @@ def _load_graph(graph_path: str) -> nx.Graph:
         check_graph_file_size_cap(resolved)
         safe = resolved
         data = json.loads(safe.read_text(encoding="utf-8"))
-        if "links" not in data and "edges" in data:
+        if not isinstance(data, dict):
+            raise ValueError("graph file root must be a JSON object")
+        if not isinstance(data.get("nodes"), list):
+            raise ValueError("graph file 'nodes' must be a JSON list")
+        if not isinstance(data.get("links"), list) and isinstance(data.get("edges"), list):
             data = dict(data, links=data["edges"])
+        if not isinstance(data.get("links"), list):
+            raise ValueError("graph file 'links' must be a JSON list")
         # Stash the on-disk logical flag before the load-time override below:
         # `directed: True` exists only so renderers can recover stored arc
         # order (#2309); tools that care about logical direction (#2487) must
@@ -60,10 +69,7 @@ def _load_graph(graph_path: str) -> nx.Graph:
                 )
         except Exception:
             pass
-        try:
-            G = json_graph.node_link_graph(data, edges="links")
-        except TypeError:
-            G = json_graph.node_link_graph(data)
+        G = normalize_graph_node_ids(load_node_link_graph(data))
         G.graph["_logical_directed"] = _logical_directed
         # Attach the work-memory overlay (derived sidecar next to graph.json) so
         # the query/MCP read surface can annotate NODE lines display-only. Empty
@@ -74,7 +80,7 @@ def _load_graph(graph_path: str) -> nx.Graph:
         except Exception:
             G.graph["_learning_overlay"] = {}
         return G
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         print(f"error: graph.json is corrupted ({exc}). Re-run /graphify to rebuild.", file=sys.stderr)
         sys.exit(1)
     except (ValueError, FileNotFoundError) as exc:
@@ -931,6 +937,57 @@ def _complete_induced_edges(G: nx.Graph, visited: set[str], edges_seen: list[tup
         edges_seen.append((u, v))
 
 
+def _adjacent(G: nx.Graph, n: str):
+    """Nodes connected to `n` in either direction.
+
+    `_load_graph` forces every graph to directed=True at parse time to
+    preserve arc order (#2309/#2487), so a plain `G.neighbors(n)` on the
+    production graph is always successors-only, even for a JSON that said
+    "directed: false" — a node reachable only via an edge that points INTO
+    it (its sole stored edge has it as the target) is silently invisible to
+    a walk that doesn't also check predecessors. Bug-hunt regression:
+    verified empirically that this dropped a real node with 3 incoming
+    calls edges and 0 outgoing ones from _bfs entirely.
+    """
+    if G.is_directed():
+        yield from G.successors(n)
+        yield from G.predecessors(n)
+    else:
+        yield from G.neighbors(n)
+
+
+def _true_edge(G: nx.Graph, n: str, neighbor: str) -> tuple[str, str]:
+    """The valid `G[u][v]` storage-order tuple for an edge discovered
+    between `n` and `neighbor`.
+
+    `_adjacent` walks predecessors as well as successors on a directed
+    graph, so `neighbor` may have been reached via the arc `neighbor->n`,
+    not `n->neighbor` — recording `(n, neighbor)` in that case produces a
+    tuple that `G[u][v]` (used later by `_subgraph_to_text`/
+    `_complete_induced_edges` for edge-data lookup) raises KeyError on,
+    since it was never a real edge.
+    """
+    if G.is_directed() and not G.has_edge(n, neighbor):
+        return (neighbor, n)
+    return (n, neighbor)
+
+
+def _true_direction(data: dict, u: str, v: str) -> tuple[str, str]:
+    """Return a validated directional hint or the edge's storage order.
+
+    ``_src``/``_tgt`` come from persisted graph data and may be stale or
+    malformed. Never let them create ghost nodes or unhashable edges in a
+    derived directed graph.
+    """
+    src, tgt = data.get("_src", u), data.get("_tgt", v)
+    try:
+        if {src, tgt} == {u, v}:
+            return src, tgt
+    except TypeError:
+        pass
+    return u, v
+
+
 def _bfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], list[tuple]]:
     # Compute hub threshold: nodes above this degree are not expanded as transit.
     # p99 of degree distribution, floored at 50 to avoid over-blocking small graphs.
@@ -952,10 +1009,10 @@ def _bfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
             # is the starting node should still be explored).
             if n not in seed_set and G.degree(n) >= hub_threshold:
                 continue
-            for neighbor in G.neighbors(n):
+            for neighbor in _adjacent(G, n):
                 if neighbor not in visited:
                     next_frontier.add(neighbor)
-                    edges_seen.append((n, neighbor))
+                    edges_seen.append(_true_edge(G, n, neighbor))
         visited.update(next_frontier)
         frontier = next_frontier
     _complete_induced_edges(G, visited, edges_seen)
@@ -981,10 +1038,10 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
         visited.add(node)
         if node not in seed_set and G.degree(node) >= hub_threshold:
             continue
-        for neighbor in G.neighbors(node):
+        for neighbor in _adjacent(G, node):
             if neighbor not in visited:
                 stack.append((neighbor, d + 1))
-                edges_seen.append((node, neighbor))
+                edges_seen.append(_true_edge(G, node, neighbor))
     _complete_induced_edges(G, visited, edges_seen)
     return visited, edges_seen
 
@@ -1006,21 +1063,16 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
     # the query (a direct hit or its close neighbors) survives the budget cut
     # instead of being pushed past it by incidental high-degree hubs (#BUG2). BFS
     # discovery order was discarded upstream (_bfs returns a set), so recompute
-    # layers here over BOTH edge directions. Deterministic: neighbor iteration is
-    # insertion-ordered and the sort key ends in str(n) (no hash-order).
-    def _adj(n):
-        if G.is_directed():
-            yield from G.successors(n)
-            yield from G.predecessors(n)
-        else:
-            yield from G.neighbors(n)
+    # layers here over BOTH edge directions (_adjacent, shared with _bfs/_dfs).
+    # Deterministic: neighbor iteration is insertion-ordered and the sort key
+    # ends in str(n) (no hash-order).
     dist: dict[str, int] = {n: 0 for n in seed_hits}
     frontier, hop = seed_hits, 0
     while frontier:
         hop += 1
         nxt = []
         for n in frontier:
-            for nb in _adj(n):
+            for nb in _adjacent(G, n):
                 if nb in nodes and nb not in dist:
                     dist[nb] = hop
                     nxt.append(nb)
@@ -1062,14 +1114,11 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             # whenever the callee is visited first. _src/_tgt (stashed on the
             # edge data by the `query` CLI loader) carry the real direction;
             # fall back to (u, v) for graphs/edges that don't set them.
-            src = d.get("_src", u)
-            tgt = d.get("_tgt", v)
-            # Guard against a stray/dangling _src/_tgt (hand-edited or adversarial
-            # graph.json): only trust them when they name exactly this edge's
+            # Guard against a stray/dangling _src/_tgt (hand-edited or
+            # adversarial graph.json): only trust hints naming this edge's
             # endpoints, else fall back to (u, v). Without this, G.nodes[src]
             # would KeyError on an unknown id (#2080 review).
-            if {src, tgt} != {u, v}:
-                src, tgt = u, v
+            src, tgt = _true_direction(d, u, v)
             context = d.get("context")
             context_suffix = f" context={sanitize_label(str(context))}" if context else ""
             # The relation SITE (call/import/reference line in the source's
@@ -1454,7 +1503,7 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
             _dg = nx.DiGraph()
             _dg.add_nodes_from(sorted(G.nodes))
             _dg.add_edges_from(sorted(
-                (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
+                _true_direction(d, u, v) for u, v, d in G.edges(data=True)
             ))
             path_nodes = nx.shortest_path(_dg, src_nid, tgt_nid)
     except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -1481,7 +1530,8 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         for a, b in ((u, v), (v, u)):
             if G.has_edge(a, b):
                 for d in edge_datas(G, a, b):
-                    (fwd if d.get("_src", a) == u else bwd).append(d)
+                    direction = _true_direction(d, a, b)
+                    (fwd if direction == (u, v) else bwd).append(d)
         datas = fwd or bwd
         forward = bool(fwd)
         rels = sorted({d.get("relation") for d in datas if d.get("relation")})
@@ -1631,6 +1681,165 @@ def _build_server(graph_path: str):
                         },
                     },
                     "required": ["question"],
+                },
+            ),
+            types.Tool(
+                name="query_graph_structured",
+                description=(
+                    "Provider-neutral read-only graph query. Returns JSON nodes (scores, "
+                    "distances, provenance) and edges between them (relation, confidence: "
+                    "EXTRACTED/INFERRED/AMBIGUOUS, context), plus a graph fingerprint, for "
+                    "any MCP client."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "depth": {"type": "integer", "default": 1, "maximum": 6},
+                        "limit": {"type": "integer", "default": 20, "maximum": 1000},
+                        "strategy": {"type": "string", "enum": ["auto", "graph", "lexical", "graph+lexical", "embedding", "hybrid"], "default": "auto"},
+                        "embedding_root": {"type": "string"},
+                        "query_vector": {"type": "array", "items": {"type": "number"}},
+                    },
+                    "required": ["question"],
+                },
+            ),
+            types.Tool(
+                name="graphify_capabilities",
+                description=(
+                    "Describe provider-neutral structural, semantic and optional embedding paths. "
+                    "This discovery call performs no network request and needs no API key."
+                ),
+                inputSchema={"type": "object", "properties": {}},
+            ),
+            types.Tool(
+                name="prepare_semantic_extraction",
+                description=(
+                    "Prepare a client-neutral semantic extraction job without an API key, "
+                    "network call, provider SDK, or model invocation. Any MCP client may execute it."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "File or directory to prepare"},
+                        "graph_path": {"type": "string"},
+                        "jobs_root": {"type": "string"},
+                        "root": {"type": "string"},
+                        "chunk_chars": {"type": "integer", "default": 20000},
+                        "deep": {"type": "boolean", "default": False},
+                    },
+                    "required": ["target"],
+                },
+            ),
+            types.Tool(
+                name="submit_semantic_extraction",
+                description=(
+                    "Validate and persist a semantic result produced by any client/model. "
+                    "The result is scoped to the prepared source files."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "jobs_root": {"type": "string"},
+                        "operation_id": {"type": "string"},
+                        "client": {"type": "object"},
+                        "model": {"type": "object"},
+                        "result": {"type": "object"},
+                        "submission": {"type": "object"},
+                        "result_fingerprint": {"type": "string"},
+                    },
+                    "required": ["operation_id"],
+                },
+            ),
+            types.Tool(
+                name="apply_semantic_extraction",
+                description=(
+                    "Apply one validated semantic result to graph.json with a stale-graph check "
+                    "and idempotent transaction marker."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "jobs_root": {"type": "string"},
+                        "operation_id": {"type": "string"},
+                        "graph_path": {"type": "string"},
+                        "root": {"type": "string"},
+                        "model": {
+                            "type": "string",
+                            "description": "Which submitted model's result to apply, when more than "
+                            "one model has been submitted for this operation_id.",
+                        },
+                    },
+                    "required": ["operation_id"],
+                },
+            ),
+            types.Tool(
+                name="semantic_extraction_status",
+                description="Return the durable state of a provider-neutral semantic operation.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "jobs_root": {"type": "string"},
+                        "operation_id": {"type": "string"},
+                    },
+                    "required": ["operation_id"],
+                },
+            ),
+            types.Tool(
+                name="embedding_prepare",
+                description="Prepare a validated optional embedding job from graph node texts; no provider or network is selected.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "graph_path": {"type": "string"},
+                        "jobs_root": {"type": "string"},
+                        "max_text_chars": {"type": "integer", "default": 8000},
+                    },
+                },
+            ),
+            types.Tool(
+                name="embedding_submit",
+                description="Validate and persist vectors generated by any client or model.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "graph_path": {"type": "string"},
+                        "jobs_root": {"type": "string"},
+                        "operation_id": {"type": "string"},
+                        "client": {"type": "object"},
+                        "model": {"type": "object"},
+                        "vectors": {"type": "array"},
+                        "submission": {"type": "object"},
+                    },
+                    "required": ["operation_id"],
+                },
+            ),
+            types.Tool(
+                name="embedding_apply",
+                description="Apply a validated embedding result to a versioned sidecar index with stale-graph protection.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "graph_path": {"type": "string"},
+                        "jobs_root": {"type": "string"},
+                        "output_root": {"type": "string"},
+                        "operation_id": {"type": "string"},
+                        "model": {
+                            "type": "string",
+                            "description": "Which submitted model's vectors to apply, when more than "
+                            "one model has been submitted for this operation_id.",
+                        },
+                    },
+                    "required": ["operation_id"],
+                },
+            ),
+            types.Tool(
+                name="embedding_status",
+                description="Return the durable state of a client-generated embedding operation.",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"jobs_root": {"type": "string"}, "operation_id": {"type": "string"}},
+                    "required": ["operation_id"],
                 },
             ),
             types.Tool(
@@ -1791,6 +2000,70 @@ def _build_server(graph_path: str):
             duration_ms=(_time.perf_counter() - _t0) * 1000,
         )
         return result
+
+    def _tool_query_graph_structured(arguments: dict) -> str:
+        from graphify.query_service import GraphQueryService
+
+        # `_select_graph` (called by `call_tool` just before this handler
+        # runs) already loaded/cached `G` for `active_graph_path` — reuse it
+        # directly instead of GraphQueryService.from_path() re-reading and
+        # re-parsing the same file from disk on every call. Measured: 0.42s
+        # of pure load+fingerprint per call on this repo's graph, entirely
+        # avoidable since the file hasn't changed between the two loads.
+        result = GraphQueryService(G, graph_path=active_graph_path).query(
+            str(arguments["question"]),
+            depth=int(arguments.get("depth", 1)),
+            limit=int(arguments.get("limit", 20)),
+            strategy=str(arguments.get("strategy", "auto")),
+            embedding_root=arguments.get("embedding_root"),
+            query_vector=arguments.get("query_vector"),
+        )
+        return json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True)
+
+    def _tool_graphify_capabilities(_: dict) -> str:
+        from graphify.capabilities import capabilities
+
+        return json.dumps(capabilities(), ensure_ascii=False, sort_keys=True)
+
+    def _tool_semantic_prepare(arguments: dict) -> str:
+        from graphify.semantic_mcp import semantic_prepare
+
+        return json.dumps(semantic_prepare(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_semantic_submit(arguments: dict) -> str:
+        from graphify.semantic_mcp import semantic_submit
+
+        return json.dumps(semantic_submit(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_semantic_apply(arguments: dict) -> str:
+        from graphify.semantic_mcp import semantic_apply
+
+        return json.dumps(semantic_apply(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_semantic_status(arguments: dict) -> str:
+        from graphify.semantic_mcp import semantic_status
+
+        return json.dumps(semantic_status(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_embedding_prepare(arguments: dict) -> str:
+        from graphify.embedding_mcp import embedding_prepare
+
+        return json.dumps(embedding_prepare(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_embedding_submit(arguments: dict) -> str:
+        from graphify.embedding_mcp import embedding_submit
+
+        return json.dumps(embedding_submit(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_embedding_apply(arguments: dict) -> str:
+        from graphify.embedding_mcp import embedding_apply
+
+        return json.dumps(embedding_apply(arguments), ensure_ascii=False, sort_keys=True)
+
+    def _tool_embedding_status(arguments: dict) -> str:
+        from graphify.embedding_mcp import embedding_status
+
+        return json.dumps(embedding_status(arguments), ensure_ascii=False, sort_keys=True)
 
     def _tool_get_node(arguments: dict) -> str:
         label = arguments["label"].lower()
@@ -1980,6 +2253,22 @@ def _build_server(graph_path: str):
 
     _handlers = {
         "query_graph": _tool_query_graph,
+        "query_graph_structured": _tool_query_graph_structured,
+        "graphify_capabilities": _tool_graphify_capabilities,
+        "prepare_semantic_extraction": _tool_semantic_prepare,
+        "submit_semantic_extraction": _tool_semantic_submit,
+        "apply_semantic_extraction": _tool_semantic_apply,
+        "semantic_extraction_status": _tool_semantic_status,
+        # Compatibility aliases for callers that discovered the initial
+        # development names before the stable protocol names were published.
+        "semantic_prepare": _tool_semantic_prepare,
+        "semantic_submit": _tool_semantic_submit,
+        "semantic_apply": _tool_semantic_apply,
+        "semantic_status": _tool_semantic_status,
+        "embedding_prepare": _tool_embedding_prepare,
+        "embedding_submit": _tool_embedding_submit,
+        "embedding_apply": _tool_embedding_apply,
+        "embedding_status": _tool_embedding_status,
         "get_node": _tool_get_node,
         "get_neighbors": _tool_get_neighbors,
         "get_community": _tool_get_community,
@@ -2066,11 +2355,28 @@ def _build_server(graph_path: str):
     async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         arguments = dict(arguments or {})
         project_path = arguments.pop("project_path", None)
+        protocol_tool = (
+            name.startswith("semantic_")
+            or name.startswith("embedding_")
+            or name in {
+                "graphify_capabilities",
+                "prepare_semantic_extraction",
+                "submit_semantic_extraction",
+                "apply_semantic_extraction",
+            }
+        )
+        if protocol_tool and project_path:
+            arguments["project_path"] = project_path
         handler = _handlers.get(name)
         if not handler:
             return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
         try:
-            _select_graph(project_path)  # bind G/communities to the target graph
+            # Semantic preparation/submission/application are durable operations
+            # over explicit paths and must also work when this server has no
+            # default graph yet. All graph read tools keep the historical
+            # context-selection behavior.
+            if not protocol_tool:
+                _select_graph(project_path)  # bind G/communities to the target graph
             return [types.TextContent(type="text", text=handler(arguments))]
         except ToolError:
             # A handler-signalled error: propagate so the result is marked

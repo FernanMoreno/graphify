@@ -797,6 +797,68 @@ def test_opencode_agents_install_merges_existing_config(tmp_path):
     assert any("graphify.js" in p for p in config["plugin"])
 
 
+def test_opencode_install_accepts_utf8_bom_config(tmp_path):
+    """The BOM accepted by the config reader must also survive the write path."""
+    import json as _json
+    from graphify.install import _agents_install
+
+    config_file = tmp_path / ".opencode" / "opencode.json"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_bytes(b"\xef\xbb\xbf" + _json.dumps({"model": "local"}).encode())
+
+    _agents_install(tmp_path, "opencode")
+
+    config = _json.loads(config_file.read_text(encoding="utf-8"))
+    assert config["model"] == "local"
+    assert any("graphify.js" in p for p in config["plugin"])
+
+
+def test_opencode_install_does_not_replace_non_object_config(tmp_path):
+    """A damaged OpenCode config must not be silently replaced by install."""
+    from graphify.install import _agents_install
+
+    config_file = tmp_path / ".opencode" / "opencode.json"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    original = "[]"
+    config_file.write_text(original, encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        _agents_install(tmp_path, "opencode")
+
+    assert config_file.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    "config_rel, hook_key, function_name",
+    [
+        (".gemini/settings.json", "BeforeTool", "_uninstall_gemini_hook"),
+        (".opencode/opencode.json", "plugin", "_uninstall_opencode_plugin"),
+        (".codex/hooks.json", "PreToolUse", "_uninstall_codex_hook"),
+        (".claude/settings.json", "PreToolUse", "_strip_graphify_hook"),
+        (".codebuddy/settings.json", "PreToolUse", "_uninstall_codebuddy_hook"),
+    ],
+)
+def test_uninstallers_ignore_malformed_json_shapes(
+    tmp_path, config_rel, hook_key, function_name
+):
+    """Uninstall must not crash or rewrite third-party scalar/list shapes."""
+    import json as _json
+    import graphify.install as install_mod
+
+    config_path = tmp_path / config_rel
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if hook_key == "plugin":
+        payload = {"plugin": {"unexpected": True}}
+    else:
+        payload = {"hooks": {hook_key: ["user hook"]}}
+    original = _json.dumps(payload)
+    config_path.write_text(original, encoding="utf-8")
+
+    getattr(install_mod, function_name)(tmp_path)
+
+    assert config_path.read_text(encoding="utf-8") == original
+
+
 def test_opencode_agents_uninstall_removes_plugin(tmp_path):
     """opencode uninstall removes the plugin file and deregisters from opencode.json."""
     import json as _json

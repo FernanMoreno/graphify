@@ -134,6 +134,9 @@ pip install graphifyy && graphify install
 graphify hook install              # تثبيت Git hooks
 graphify update ./src              # إعادة استخراج ملفات الكود، بدون LLM
 graphify watch ./src               # تحديث تلقائي للرسم البياني
+graphify watch ./src --ui                          # عرض الرسم البياني عبر HTTP محلي مع تحديث تلقائي للمتصفح
+graphify watch ./src --ui --port 3000               # منفذ مخصص (الافتراضي 8000)
+graphify watch ./src --ui --no-open                 # دون فتح المتصفح تلقائيًا
 ```
 
 <div dir="rtl">

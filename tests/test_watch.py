@@ -15,6 +15,8 @@ from graphify.watch import (
     _check_shrink,
     _batch_triggers_rebuild,
     _batch_needs_llm_flag,
+    _resolve_community_labels,
+    _ast_manifest_files,
     _GRAPHIFY_OUT,
 )
 
@@ -1901,6 +1903,51 @@ def test_drain_pending_dedupes_and_skips_blank_lines(tmp_path):
 
     drained = _drain_pending(out)
     assert drained == [Path("a.py"), Path("b.py"), Path("c.py")]
+
+
+def test_drain_pending_preserves_arrival_during_handoff(tmp_path, monkeypatch):
+    """A hook arriving while the queue is being drained must not be lost."""
+    from graphify import watch as watch_mod
+    from graphify.watch import _drain_pending, _queue_pending
+
+    out = tmp_path / "graphify-out"
+    _queue_pending(out, [Path("before.py")])
+    original_replace = watch_mod.os.replace
+    injected = False
+
+    def replace_and_queue(source, destination):
+        nonlocal injected
+        original_replace(source, destination)
+        if not injected:
+            injected = True
+            _queue_pending(out, [Path("during.py")])
+
+    monkeypatch.setattr(watch_mod.os, "replace", replace_and_queue)
+
+    assert _drain_pending(out) == [Path("before.py")]
+    assert _drain_pending(out) == [Path("during.py")]
+
+
+def test_drain_pending_restores_snapshot_when_read_fails(tmp_path, monkeypatch):
+    """A failed snapshot read must remain visible to the next drain."""
+    from graphify import watch as watch_mod
+    from graphify.watch import _drain_pending, _queue_pending, _PENDING_FILENAME
+
+    out = tmp_path / "graphify-out"
+    _queue_pending(out, [Path("unreadable.py")])
+    original_read_text = Path.read_text
+
+    def fail_snapshot_read(path, *args, **kwargs):
+        if path.name.startswith(f".{_PENDING_FILENAME}."):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(watch_mod.Path, "read_text", fail_snapshot_read)
+    assert _drain_pending(out) == []
+    assert (out / _PENDING_FILENAME).exists()
+
+    monkeypatch.setattr(watch_mod.Path, "read_text", original_read_text)
+    assert _drain_pending(out) == [Path("unreadable.py")]
 
 
 def test_queue_pending_noop_on_empty_list(tmp_path):
@@ -4114,6 +4161,120 @@ def test_markdown_reconcile_does_not_resurrect_a_deleted_target(tmp_path):
     ), "no edge should still point at the deleted document's node"
 
 
+# --- Unit tests for _rebuild_code()'s decomposed phases (specs/003-rebuild-code-decomposition) ---
+# These call the extracted units directly, bypassing _rebuild_code()'s full pipeline,
+# to prove SC-001 (independent testability) rather than only exercising them
+# transitively through _rebuild_code().
+
+def _labeled_graph():
+    import networkx as nx
+    G = nx.Graph()
+    G.add_edge("a", "b")
+    G.add_edge("a", "c")
+    G.add_node("d")
+    communities = {0: ["a", "b", "c"], 1: ["d"]}
+    return G, communities
+
+
+def test_resolve_community_labels_no_saved_labels_hub_fills_all(tmp_path):
+    G, communities = _labeled_graph()
+    labels = _resolve_community_labels(G, communities, tmp_path)
+    assert set(labels) == {0, 1}
+    # "a" has the highest degree (2) in community 0 -> hub name.
+    assert labels[0] == "a"
+
+
+def test_resolve_community_labels_fresh_signature_reuses_saved_label(tmp_path):
+    import json
+    from graphify.cluster import community_member_sigs
+
+    G, communities = _labeled_graph()
+    sigs = community_member_sigs(communities)
+    (tmp_path / ".graphify_labels.json").write_text(
+        json.dumps({"0": "custom_name", "1": "d_solo"}), encoding="utf-8"
+    )
+    (tmp_path / ".graphify_labels.json.sig").write_text(
+        json.dumps({str(k): v for k, v in sigs.items()}), encoding="utf-8"
+    )
+    labels = _resolve_community_labels(G, communities, tmp_path)
+    assert labels == {0: "custom_name", 1: "d_solo"}
+
+
+def test_resolve_community_labels_stale_signature_renames_and_warns(tmp_path, capsys):
+    import json
+
+    G, communities = _labeled_graph()
+    (tmp_path / ".graphify_labels.json").write_text(
+        json.dumps({"0": "stale_name", "1": "d_solo"}), encoding="utf-8"
+    )
+    # Sig file describes a DIFFERENT membership than the current communities,
+    # so both labels must be treated as stale and hub-filled instead.
+    (tmp_path / ".graphify_labels.json.sig").write_text(
+        json.dumps({"0": "not-the-real-signature", "1": "also-wrong"}), encoding="utf-8"
+    )
+    labels = _resolve_community_labels(G, communities, tmp_path)
+    assert labels[0] == "a"  # hub-filled, not "stale_name"
+    assert labels[1] == "d"
+    assert "community set changed since labeling" in capsys.readouterr().err
+
+
+def test_resolve_community_labels_no_sig_file_same_count_reuses_labels(tmp_path):
+    import json
+
+    G, communities = _labeled_graph()
+    (tmp_path / ".graphify_labels.json").write_text(
+        json.dumps({"0": "custom_name", "1": "d_solo"}), encoding="utf-8"
+    )
+    # No .sig sidecar: falls back to the community-COUNT heuristic. Equal
+    # count (2 == 2) is the "unchanged" signal, so saved labels are kept.
+    labels = _resolve_community_labels(G, communities, tmp_path)
+    assert labels == {0: "custom_name", 1: "d_solo"}
+
+
+def test_resolve_community_labels_exception_inside_propagates(tmp_path, monkeypatch):
+    """spec.md Edge Cases #3: an exception raised inside label resolution
+    must propagate uncaught out of this function — _rebuild_code()'s
+    existing wrapper (unchanged by this feature) is what catches it."""
+    import graphify.cluster as _cluster_mod
+
+    G, communities = _labeled_graph()
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_cluster_mod, "label_communities_by_hub", _boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        _resolve_community_labels(G, communities, tmp_path)
+
+
+# --- _ast_manifest_files ---
+
+def test_ast_manifest_files_no_failures_returns_detected_files_unchanged():
+    detected = {"files": {"code": ["a.py", "b.py"], "document": []}}
+    result = _ast_manifest_files(detected, set())
+    assert result is detected["files"]
+
+
+def test_ast_manifest_files_filters_as_given_path():
+    detected = {"files": {"code": ["a.py", "b.py"], "document": []}}
+    result = _ast_manifest_files(detected, {"a.py"})
+    assert result == {"code": ["b.py"], "document": []}
+
+
+def test_ast_manifest_files_filters_by_resolved_path_form(tmp_path):
+    (tmp_path / "sub").mkdir()
+    a = tmp_path / "sub" / "a.py"
+    a.write_text("x = 1\n")
+    # detected["files"] carries an unresolved form (redundant "sub/../sub"
+    # segment); failed_ast_sources carries the clean resolved form. Only the
+    # `str(Path(f).resolve()) in failed_res` fallback branch can match these.
+    unresolved_form = str(tmp_path / "sub" / ".." / "sub" / "a.py")
+    detected = {"files": {"code": [unresolved_form, "b.py"], "document": []}}
+    result = _ast_manifest_files(detected, {str(a.resolve())})
+    assert unresolved_form not in result["code"]
+    assert result["code"] == ["b.py"]
+
+
 def test_watch_cli_parses_ui_flags_and_starts_server(tmp_path):
     """End-to-end: real subprocess, real graphify.ui_server — confirms the
     CLI's argv-walk actually reaches watch()/serve_ui() with the right
@@ -4179,6 +4340,49 @@ def test_watch_ui_port_in_use_exits_nonzero(tmp_path):
         assert exc_info.value.code == 1
     finally:
         blocker.close()
+
+
+def test_watch_ui_port_in_use_is_identified_on_windows_too(tmp_path, monkeypatch, capsys):
+    """Bug-hunt regression: on Windows, ThreadingHTTPServer's SO_REUSEADDR
+    means a genuinely-busy port raises WSAEACCES (errno 13, winerror 10013),
+    not WSAEADDRINUSE (errno 10048) like POSIX's EADDRINUSE (98) — verified
+    against a real Windows CPython 3.13 install. Checking only
+    `exc.errno == errno.EADDRINUSE` (Linux's value) misses this entirely and
+    silently falls back to the generic "failed to start" message, which is
+    what shipped in commit 6aaf6c1 before this fix."""
+    from graphify import watch as watch_mod
+
+    def _fake_serve_ui(out_dir, *, host="127.0.0.1", port=8000, open_browser=True):
+        exc = OSError(13, "[WinError 10013] An attempt was made to access a "
+                           "socket in a way forbidden by its access permissions")
+        exc.winerror = 10013
+        raise exc
+
+    monkeypatch.setattr(watch_mod, "serve_ui", _fake_serve_ui)
+
+    (tmp_path / "graphify-out").mkdir()
+    with pytest.raises(SystemExit) as exc_info:
+        watch_mod.watch(tmp_path, ui=True, ui_port=8080, ui_open=False)
+    assert exc_info.value.code == 1
+
+    err = capsys.readouterr().err
+    assert "already in use" in err
+    assert "try --port" in err
+
+
+def test_watch_ui_port_out_of_range_exits_cleanly_not_traceback(tmp_path):
+    """Bug-hunt regression: socket.bind() raises OverflowError (not OSError)
+    for a port outside 0-65535 — verified directly against a real bind()
+    call. The except OSError handler around serve_ui() didn't catch it, so
+    watch(ui_port=99999) crashed with a raw traceback and skipped the
+    observer.stop()/join() cleanup, instead of the clean exit(1) every other
+    startup failure on this path gets."""
+    from graphify.watch import watch
+
+    (tmp_path / "graphify-out").mkdir()
+    with pytest.raises(SystemExit) as exc_info:
+        watch(tmp_path, ui=True, ui_port=99999, ui_open=False)
+    assert exc_info.value.code == 1
 
 
 def test_watch_cli_port_flag_rejects_non_integer_value(tmp_path):

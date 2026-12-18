@@ -32,6 +32,7 @@ from graphify.extractors.base import (  # noqa: F401
     _make_id,
     _read_text,
 )
+from graphify.extractors.context import scan_root as _extractor_scan_root
 from graphify.extractors.apex import extract_apex  # noqa: F401
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
@@ -5632,7 +5633,8 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
     previous_root = _XAML_ACTIVE_EXTRACT_ROOT
     _XAML_ACTIVE_EXTRACT_ROOT = root.resolve()
     try:
-        return _safe_extract(extractor, path)
+        with _extractor_scan_root(root):
+            return _safe_extract(extractor, path)
     finally:
         _XAML_ACTIVE_EXTRACT_ROOT = previous_root
 
@@ -5856,79 +5858,35 @@ def _extract_sequential(
 _PARALLEL_THRESHOLD = 20
 
 
-def extract(
-    paths: list[Path],
-    cache_root: Path | None = None,
-    *,
-    root: Path | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    resolution_context_nodes: list[dict] | None = None,
-    resolution_context_edges: list[dict] | None = None,
-) -> dict:
-    """Extract AST nodes and edges from a list of code files.
+def _reset_run_caches() -> None:
+    """Clear module-level caches that must not leak stale state across runs.
 
-    Two-pass process:
-    1. Per-file structural extraction (classes, functions, imports)
-    2. Cross-file import resolution: turns file-level imports into
-       class-level INFERRED edges (DigestAuth --uses--> Response)
-
-    Args:
-        paths: files to extract from
-        root: explicit anchor for source_file relativization, node ids, and
-            symbol resolution. Pass the SCAN root whenever the cache lives
-            somewhere else (`--out`); without it the anchor falls back to
-            cache_root and every scanned file reads as out-of-root (#1941).
-        cache_root: explicit root for graphify-out/cache/ (overrides the
-            inferred common path prefix). Pass Path('.') when running on a
-            subdirectory so the cache stays at ./graphify-out/cache/.
-            Anchors ids/source_file only as a fallback when `root` is unset.
-        parallel: if True and there are >= _PARALLEL_THRESHOLD uncached files,
-            use ProcessPoolExecutor for multi-core extraction.
-        max_workers: max subprocess count. Defaults to cpu_count (or the
-            value of GRAPHIFY_MAX_WORKERS if set), bounded by len(uncached_work).
-        resolution_context_nodes: read-only AST nodes from files that are NOT
-            being extracted this run (an incremental rebuild's unchanged
-            corpus, #2406). They extend the cross-file resolution indexes —
-            the shared direct-call pass's label/file indexes, the
-            indirect_call callable guard (via the persisted `_callable` /
-            `_callable_class` markers, #2438), and the member-call resolvers
-            run by `run_language_resolvers` (#2437) — so a changed caller can
-            still bind `foo()`, `obj.method()`, or `submit(handler)` to an
-            unchanged callee. They are never parsed, mutated, or returned;
-            raw_calls come only from `paths`, so only edges sourced by the
-            re-extracted files are emitted.
-        resolution_context_edges: the `contains`/`method` edges of the same
-            unchanged corpus (#2437). The member-call resolvers walk these to
-            map a receiver type to the single class owning the called method;
-            without them an unchanged callee's class never passes the
-            single-definition guard. Read-only, same contract as
-            resolution_context_nodes: they widen the resolvers' view but only
-            fresh results are appended to the returned nodes/edges.
+    `graphify watch` and the MCP server call extract() repeatedly in one
+    process; workspace package manifests/globs and tsconfig/jsconfig
+    compilerOptions can change between runs, so these are cleared per-run
+    (not per-file, which would defeat within-run caching).
     """
-    paths = [Path(p) for p in paths]
-    anchor_root = Path(root) if root is not None else None
-    _check_tree_sitter_version()
-    _raise_recursion_limit()
-    # Workspace package manifests/globs can change during watch or repeated extraction.
     _WORKSPACE_PACKAGE_CACHE.clear()
-    # tsconfig/jsconfig compilerOptions are the same kind of state: keyed by
-    # config path with no mtime component, so an edit to `paths` or `baseUrl`
-    # was never observed again for the life of the process. `graphify watch`
-    # and the MCP server both call extract() repeatedly in one process, so
-    # every rebuild after the edit kept resolving through the stale alias map.
-    # Clearing per run, not per file, leaves within-run caching intact.
     _TSCONFIG_ALIAS_CACHE.clear()
     _TSCONFIG_BASEURL_CACHE.clear()
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
 
-    # Infer a common root for cache keys (use first diverging segment, not sum of all matches)
+
+def _infer_root(paths: list[Path], root: Path | None, cache_root: Path | None) -> Path:
+    """Infer the anchor root for cache keys, node ids, and symbol resolution.
+
+    Uses the first diverging path segment (not the sum of all matches) as the
+    common prefix of `paths`. An explicit `root` always wins; `cache_root` is
+    only a fallback anchor (it happens to equal the scan root for the no---out
+    CLI path and for watch, but with --out it is the OUTPUT dir — letting it
+    anchor made every scanned file read as out-of-root, #1941).
+    """
     try:
         if not paths:
-            root = Path(".")
+            inferred = Path(".")
         elif len(paths) == 1:
-            root = paths[0].parent
+            inferred = paths[0].parent
         else:
             min_parts = min(len(p.parts) for p in paths)
             common_len = 0
@@ -5937,45 +5895,32 @@ def extract(
                     common_len += 1
                 else:
                     break
-            root = Path(*paths[0].parts[:common_len]) if common_len else Path(".")
-    except Exception:
-        root = Path(".")
-    # An explicit anchor wins. cache_root is only a fallback anchor: it happens to
-    # equal the scan root for the no---out CLI path and for watch, but with --out it
-    # is the OUTPUT dir, and letting it anchor made every scanned file "out-of-root"
-    # -> _portable_out_of_root_sf() -> bare basename for the whole corpus (#1941).
-    if anchor_root is not None:
-        root = anchor_root
+            inferred = Path(*paths[0].parts[:common_len]) if common_len else Path(".")
+    except Exception as exc:
+        print(
+            f"  warning: failed to infer a common root from {len(paths)} "
+            f"path(s), falling back to '.': {exc}",
+            file=sys.stderr, flush=True,
+        )
+        inferred = Path(".")
+    if root is not None:
+        inferred = root
     elif cache_root is not None:
-        root = cache_root
-    root = root.resolve()
+        inferred = cache_root
+    return inferred.resolve()
 
-    # #1774: the cache is an OUTPUT, so when no explicit cache_root is given it is
-    # written under the current working directory — never `root` (the inferred
-    # common parent of the inputs), which would drop graphify-out/ inside a
-    # read-only or foreign corpus. `root` still anchors the content-hash keys,
-    # node ids, symbol resolution, and the XAML project-scan boundary; only the
-    # cache directory's location diverges from it.
-    cache_location = (cache_root if cache_root is not None else Path(".")).resolve()
-    total = len(paths)
 
-    # Phase 1: separate cached hits from uncached work
-    per_file: list[dict | None] = [None] * total
-    uncached_work: list[tuple[int, Path]] = []
-
-    for i, path in enumerate(paths):
-        if _get_extractor(path) is None:
-            per_file[i] = {"nodes": [], "edges": []}
-            continue
-        bypass_cache = path.suffix in _JS_CACHE_BYPASS_SUFFIXES
-        if not bypass_cache:
-            cached = load_cached(path, root, cache_root=cache_location)
-            if cached is not None:
-                per_file[i] = cached
-                continue
-        uncached_work.append((i, path))
-
-    # Phase 2: extract uncached files (parallel or sequential)
+def _run_extraction_workers(
+    uncached_work: list[tuple[int, Path]],
+    per_file: list[dict | None],
+    root: Path,
+    parallel: bool,
+    max_workers: int | None,
+    total: int,
+    cache_location: Path,
+) -> None:
+    """Dispatch uncached work to parallel or sequential extraction, mutating
+    `per_file` in place, then fill any slot a broken run left as None."""
     if uncached_work:
         ran_parallel = False
         if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
@@ -6002,6 +5947,13 @@ def extract(
                 "error": "internal: no extraction result produced",
             }
 
+
+def _collect_extraction_warnings(
+    paths: list[Path], per_file: list[dict | None], root: Path,
+) -> list[str]:
+    """Print the four post-dispatch warning passes and return failed_sources
+    (sources that must NOT be stamped up-to-date in the incremental manifest,
+    #2543)."""
     # #1666: surface any source file an extractor accepted but that produced zero
     # nodes (not even a file node). Such a file is silently absent from the graph,
     # so affected/explain are blind to and through it with no other signal.
@@ -6165,6 +6117,46 @@ def extract(
             file=sys.stderr, flush=True,
         )
 
+    return _failed_sources
+
+
+def _load_cache_hits(
+    paths: list[Path], root: Path, cache_location: Path,
+) -> tuple[list[dict | None], list[tuple[int, Path]]]:
+    """Split `paths` into cache hits (filled into per_file) and uncached work."""
+    total = len(paths)
+    per_file: list[dict | None] = [None] * total
+    uncached_work: list[tuple[int, Path]] = []
+
+    for i, path in enumerate(paths):
+        if _get_extractor(path) is None:
+            per_file[i] = {"nodes": [], "edges": []}
+            continue
+        bypass_cache = path.suffix in _JS_CACHE_BYPASS_SUFFIXES
+        if not bypass_cache:
+            cached = load_cached(path, root, cache_root=cache_location)
+            if cached is not None:
+                per_file[i] = cached
+                continue
+        uncached_work.append((i, path))
+
+    return per_file, uncached_work
+
+
+def _resolve_cross_file(
+    per_file: list[dict | None],
+    paths: list[Path],
+    root: Path,
+    resolution_context_nodes: list[dict] | None,
+    resolution_context_edges: list[dict] | None,
+) -> tuple[list[dict], list[dict]]:
+    """Cross-file resolution: merge per-file results, canonicalize ids,
+    run language resolvers, and synthesize indirect-call edges. Kept as one
+    unit (not split further) after research found its ~15 internal steps
+    share mutable state (id_remap/prefix_remap/stem_forms/callable_nids/
+    the _portable_out_of_root_sf closure) with documented order-dependence
+    that a finer split could not safely preserve without excessive risk.
+    """
     all_nodes: list[dict] = []
     all_edges: list[dict] = []
     all_raw_calls: list[dict] = []
@@ -7274,6 +7266,85 @@ def extract(
         if _sf and "\\" in str(_sf):
             _item["source_file"] = PurePath(_sf).as_posix()
 
+    return all_nodes, all_edges
+
+
+def extract(
+    paths: list[Path],
+    cache_root: Path | None = None,
+    *,
+    root: Path | None = None,
+    parallel: bool = True,
+    max_workers: int | None = None,
+    resolution_context_nodes: list[dict] | None = None,
+    resolution_context_edges: list[dict] | None = None,
+) -> dict:
+    """Extract AST nodes and edges from a list of code files.
+
+    Two-pass process:
+    1. Per-file structural extraction (classes, functions, imports)
+    2. Cross-file import resolution: turns file-level imports into
+       class-level INFERRED edges (DigestAuth --uses--> Response)
+
+    Args:
+        paths: files to extract from
+        root: explicit anchor for source_file relativization, node ids, and
+            symbol resolution. Pass the SCAN root whenever the cache lives
+            somewhere else (`--out`); without it the anchor falls back to
+            cache_root and every scanned file reads as out-of-root (#1941).
+        cache_root: explicit root for graphify-out/cache/ (overrides the
+            inferred common path prefix). Pass Path('.') when running on a
+            subdirectory so the cache stays at ./graphify-out/cache/.
+            Anchors ids/source_file only as a fallback when `root` is unset.
+        parallel: if True and there are >= _PARALLEL_THRESHOLD uncached files,
+            use ProcessPoolExecutor for multi-core extraction.
+        max_workers: max subprocess count. Defaults to cpu_count (or the
+            value of GRAPHIFY_MAX_WORKERS if set), bounded by len(uncached_work).
+        resolution_context_nodes: read-only AST nodes from files that are NOT
+            being extracted this run (an incremental rebuild's unchanged
+            corpus, #2406). They extend the cross-file resolution indexes —
+            the shared direct-call pass's label/file indexes, the
+            indirect_call callable guard (via the persisted `_callable` /
+            `_callable_class` markers, #2438), and the member-call resolvers
+            run by `run_language_resolvers` (#2437) — so a changed caller can
+            still bind `foo()`, `obj.method()`, or `submit(handler)` to an
+            unchanged callee. They are never parsed, mutated, or returned;
+            raw_calls come only from `paths`, so only edges sourced by the
+            re-extracted files are emitted.
+        resolution_context_edges: the `contains`/`method` edges of the same
+            unchanged corpus (#2437). The member-call resolvers walk these to
+            map a receiver type to the single class owning the called method;
+            without them an unchanged callee's class never passes the
+            single-definition guard. Read-only, same contract as
+            resolution_context_nodes: they widen the resolvers' view but only
+            fresh results are appended to the returned nodes/edges.
+    """
+    paths = [Path(p) for p in paths]
+    anchor_root = Path(root) if root is not None else None
+    _check_tree_sitter_version()
+    _raise_recursion_limit()
+    _reset_run_caches()
+    root = _infer_root(paths, anchor_root, cache_root)
+
+    # #1774: the cache is an OUTPUT, so when no explicit cache_root is given it is
+    # written under the current working directory — never `root` (the inferred
+    # common parent of the inputs), which would drop graphify-out/ inside a
+    # read-only or foreign corpus. `root` still anchors the content-hash keys,
+    # node ids, symbol resolution, and the XAML project-scan boundary; only the
+    # cache directory's location diverges from it.
+    cache_location = (cache_root if cache_root is not None else Path(".")).resolve()
+    total = len(paths)
+
+    per_file, uncached_work = _load_cache_hits(paths, root, cache_location)
+    _run_extraction_workers(
+        uncached_work, per_file, root, parallel, max_workers, total, cache_location,
+    )
+
+    _failed_sources = _collect_extraction_warnings(paths, per_file, root)
+
+    all_nodes, all_edges = _resolve_cross_file(
+        per_file, paths, root, resolution_context_nodes, resolution_context_edges,
+    )
     return {
         "nodes": all_nodes,
         "edges": all_edges,

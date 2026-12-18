@@ -37,6 +37,16 @@ def test_god_nodes_have_required_keys():
     assert "degree" in result[0]
 
 
+@pytest.mark.parametrize("top_n", [0, -1])
+def test_analyzers_return_no_results_for_non_positive_limits(top_n):
+    """A zero/negative result limit must not leak one fallback item."""
+    G = make_graph()
+
+    assert god_nodes(G, top_n=top_n) == []
+    assert surprising_connections(G, cluster(G), top_n=top_n) == []
+    assert suggest_questions(G, {}, {}, top_n=top_n) == []
+
+
 def test_surprising_connections_cross_source_multi_file():
     """Multi-file graph: should find cross-file edges between real entities."""
     G = make_graph()
@@ -724,6 +734,12 @@ def test_find_import_cycles_ignores_non_import_relations():
 
 def test_find_import_cycles_empty_graph():
     assert find_import_cycles(nx.DiGraph()) == []
+
+
+@pytest.mark.parametrize("top_n", [0, -1])
+def test_find_import_cycles_honors_non_positive_limit(top_n):
+    G = _make_cycle_graph_directed()
+    assert find_import_cycles(G, top_n=top_n) == []
 
 
 def test_find_import_cycles_no_cycles():

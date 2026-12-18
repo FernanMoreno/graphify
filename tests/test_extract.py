@@ -4165,3 +4165,229 @@ def test_extract_genuinely_empty_json_still_failed(tmp_path, monkeypatch):
     p.write_text("{}\n")
     result = _ex.extract([p], cache_root=tmp_path)
     assert [Path(x).name for x in result.get("failed_sources", [])] == ["meta.json"]
+
+
+# --- Unit tests for extract()'s decomposed phases (specs/002-extract-decomposition) ---
+# These call the extracted units directly, bypassing extract()'s full pipeline,
+# to prove SC-002 (independent testability) rather than only exercising them
+# transitively through extract().
+
+
+def test_infer_root_empty_paths_falls_back_to_cwd():
+    from graphify.extract import _infer_root
+
+    assert _infer_root([], None, None) == Path(".").resolve()
+
+
+def test_infer_root_single_path_uses_parent():
+    from graphify.extract import _infer_root
+
+    p = Path("some/dir/file.py")
+    assert _infer_root([p], None, None) == Path("some/dir").resolve()
+
+
+def test_infer_root_multiple_paths_common_prefix():
+    from graphify.extract import _infer_root
+
+    paths = [Path("proj/src/a.py"), Path("proj/src/b.py"), Path("proj/tests/c.py")]
+    assert _infer_root(paths, None, None) == Path("proj").resolve()
+
+
+def test_infer_root_no_common_prefix_falls_back_to_cwd():
+    from graphify.extract import _infer_root
+
+    paths = [Path("proj_a/x.py"), Path("proj_b/y.py")]
+    assert _infer_root(paths, None, None) == Path(".").resolve()
+
+
+def test_infer_root_explicit_root_wins_over_inference():
+    from graphify.extract import _infer_root
+
+    explicit = Path("explicit/anchor")
+    paths = [Path("unrelated/a.py"), Path("unrelated/b.py")]
+    assert _infer_root(paths, explicit, Path("fallback")) == explicit.resolve()
+
+
+def test_infer_root_cache_root_used_only_when_root_unset():
+    from graphify.extract import _infer_root
+
+    cache_root = Path("cache/anchor")
+    paths = [Path("unrelated/a.py")]
+    assert _infer_root(paths, None, cache_root) == cache_root.resolve()
+
+
+def test_infer_root_swallowed_exception_logs_warning(capsys):
+    """A failure inside the common-prefix inference must not be silent — the
+    rest of extract.py logs similar fallback warnings to stderr; this one
+    was silent (CODE_IMPROVEMENTS.md #5)."""
+    from graphify.extract import _infer_root
+
+    class _BadPath:
+        @property
+        def parts(self):
+            raise RuntimeError("boom")
+
+    result = _infer_root([_BadPath(), _BadPath()], None, None)
+    assert result == Path(".").resolve()
+    assert "boom" in capsys.readouterr().err
+
+
+def test_load_cache_hits_all_cached(tmp_path):
+    """A file already in cache is returned as a hit; no uncached work remains."""
+    from graphify.extract import _load_cache_hits, extract
+
+    p = tmp_path / "a.py"
+    p.write_text("def f(): pass\n")
+    # Populate the cache the same way extract() would.
+    extract([p], cache_root=tmp_path)
+    per_file, uncached_work = _load_cache_hits([p], tmp_path.resolve(), tmp_path.resolve())
+    assert uncached_work == []
+    assert per_file[0] is not None and per_file[0].get("nodes")
+
+
+def test_load_cache_hits_all_uncached(tmp_path):
+    """A never-seen file with a real extractor lands in uncached_work."""
+    from graphify.extract import _load_cache_hits
+
+    p = tmp_path / "b.py"
+    p.write_text("def g(): pass\n")
+    per_file, uncached_work = _load_cache_hits([p], tmp_path.resolve(), tmp_path.resolve())
+    assert per_file == [None]
+    assert uncached_work == [(0, p)]
+
+
+def test_load_cache_hits_mixed(tmp_path):
+    """One cached file and one fresh file split correctly by index."""
+    from graphify.extract import _load_cache_hits, extract
+
+    cached = tmp_path / "cached.py"
+    cached.write_text("def f(): pass\n")
+    extract([cached], cache_root=tmp_path)
+    fresh = tmp_path / "fresh.py"
+    fresh.write_text("def g(): pass\n")
+
+    per_file, uncached_work = _load_cache_hits(
+        [cached, fresh], tmp_path.resolve(), tmp_path.resolve()
+    )
+    assert per_file[0] is not None and per_file[0].get("nodes")
+    assert per_file[1] is None
+    assert uncached_work == [(1, fresh)]
+
+
+def test_load_cache_hits_bypasses_cache_for_js_suffixes(tmp_path, monkeypatch):
+    """Suffixes in _JS_CACHE_BYPASS_SUFFIXES always land in uncached_work,
+    even when a (stale) cache entry exists for them (#analogous to extract.py's
+    own bypass_cache branch)."""
+    from graphify.extract import _load_cache_hits
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    bypass_suffix = next(iter(_JS_CACHE_BYPASS_SUFFIXES))
+    p = tmp_path / f"bypassed{bypass_suffix}"
+    p.write_text("export const x = 1;\n")
+    # Even if load_cached WOULD return a hit, the bypass suffix must never call it.
+    monkeypatch.setattr(
+        "graphify.extract.load_cached",
+        lambda *a, **k: pytest.fail("load_cached must not be called for a bypass suffix"),
+    )
+    per_file, uncached_work = _load_cache_hits([p], tmp_path.resolve(), tmp_path.resolve())
+    assert uncached_work == [(0, p)]
+
+
+def test_collect_extraction_warnings_empty_source(tmp_path, capsys):
+    """#1666: an extractor-accepted file that produced zero nodes is warned about
+    and counted as a failed source."""
+    from graphify.extract import _collect_extraction_warnings
+
+    p = tmp_path / "empty.py"
+    per_file = [{"nodes": [], "edges": []}]
+    failed = _collect_extraction_warnings([p], per_file, tmp_path.resolve())
+    assert failed == [str(p)]
+    assert "zero nodes" in capsys.readouterr().err
+
+
+def test_collect_extraction_warnings_no_extractor(tmp_path, capsys):
+    """#1689: a code-classified extension with no AST extractor wired up is
+    surfaced explicitly, and does not appear in failed_sources (no extractor
+    means _get_extractor(_p) is None, exempting it from the #2543 gate)."""
+    from graphify.extract import _collect_extraction_warnings
+
+    p = tmp_path / "unsupported.r"
+    per_file = [{"nodes": [], "edges": []}]
+    failed = _collect_extraction_warnings([p], per_file, tmp_path.resolve())
+    assert failed == []
+    assert "no AST" in capsys.readouterr().err
+
+
+def test_collect_extraction_warnings_error_populates_failed_sources(tmp_path):
+    """An extractor error is always reported in failed_sources (#2543)."""
+    from graphify.extract import _collect_extraction_warnings
+
+    p = tmp_path / "broken.py"
+    per_file = [{"nodes": [], "edges": [], "error": "boom"}]
+    failed = _collect_extraction_warnings([p], per_file, tmp_path.resolve())
+    assert failed == [str(p)]
+
+
+def test_run_extraction_workers_sequential_below_threshold(monkeypatch):
+    """Below _PARALLEL_THRESHOLD, extraction dispatches sequentially even
+    when parallel=True (FR-007: threshold boundary preserved)."""
+    import graphify.extract as _ex
+
+    calls = []
+    monkeypatch.setattr(_ex, "_extract_parallel", lambda *a, **k: calls.append("parallel") or True)
+    monkeypatch.setattr(_ex, "_extract_sequential", lambda *a, **k: calls.append("sequential"))
+
+    n = _ex._PARALLEL_THRESHOLD - 1
+    uncached_work = [(i, Path(f"f{i}.py")) for i in range(n)]
+    per_file = [None] * n
+    _ex._run_extraction_workers(uncached_work, per_file, Path("."), True, None, n, Path("."))
+    assert calls == ["sequential"]
+
+
+def test_run_extraction_workers_parallel_at_threshold(monkeypatch):
+    """At exactly _PARALLEL_THRESHOLD, extraction dispatches to the parallel
+    path (FR-007: threshold boundary preserved)."""
+    import graphify.extract as _ex
+
+    calls = []
+    monkeypatch.setattr(_ex, "_extract_parallel", lambda *a, **k: calls.append("parallel") or True)
+    monkeypatch.setattr(_ex, "_extract_sequential", lambda *a, **k: calls.append("sequential"))
+
+    n = _ex._PARALLEL_THRESHOLD
+    uncached_work = [(i, Path(f"f{i}.py")) for i in range(n)]
+    per_file = [None] * n
+    _ex._run_extraction_workers(uncached_work, per_file, Path("."), True, None, n, Path("."))
+    assert calls == ["parallel"]
+
+
+def test_run_extraction_workers_retries_only_unfinished_slots_on_pool_break(monkeypatch):
+    """#2444: when _extract_parallel returns False (pool broke), only the
+    per_file slots it left None are re-extracted sequentially — not the
+    whole batch. This is the highest-value new test: it protects a subtle,
+    bug-motivated behavior with no dedicated existing coverage."""
+    import graphify.extract as _ex
+
+    n = _ex._PARALLEL_THRESHOLD
+    uncached_work = [(i, Path(f"f{i}.py")) for i in range(n)]
+    per_file = [None] * n
+
+    def fake_parallel(work, pf, root, max_workers, total, cache_location):
+        # Simulate the pool completing the first half before breaking.
+        for i, _p in work[: n // 2]:
+            pf[i] = {"nodes": [], "edges": []}
+        return False  # signal: fall back, but slots above are already filled
+
+    retried_indices = []
+
+    def fake_sequential(work, pf, root, total, cache_location):
+        retried_indices.extend(i for i, _p in work)
+        for i, _p in work:
+            pf[i] = {"nodes": [], "edges": []}
+
+    monkeypatch.setattr(_ex, "_extract_parallel", fake_parallel)
+    monkeypatch.setattr(_ex, "_extract_sequential", fake_sequential)
+
+    _ex._run_extraction_workers(uncached_work, per_file, Path("."), True, None, n, Path("."))
+
+    assert retried_indices == list(range(n // 2, n))
+    assert all(slot is not None for slot in per_file)

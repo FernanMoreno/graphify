@@ -12,8 +12,15 @@ Code files are not sent to the LLM semantic extractor in the normal pipeline. If
 **Pass 2 — Video and audio (local, no API calls)**
 Video and audio files are transcribed with faster-whisper. To focus the transcript on your domain, the transcription prompt is seeded with your top god nodes (the most-connected concepts in your code graph so far). Transcripts are cached — re-runs skip already-processed files.
 
-**Pass 3 — Docs, papers, images (Claude subagents, costs tokens)**
-Claude runs in parallel over markdown, PDFs, images, and transcripts. Each subagent reads a batch of files and outputs a JSON fragment: nodes, edges, and any group relationships. The fragments are merged into a single graph.
+**Pass 3 — Docs, papers, images (optional semantic extraction)**
+Graphify prepares bounded, source-fingerprinted chunks for markdown, PDFs,
+images, and transcripts. A configured backend may process them directly, or
+any MCP client/model can execute the same provider-neutral prepare/submit/apply
+contract. Results are validated, merged and applied transactionally; no
+specific client or API key is required by the protocol. Without a backend,
+the structural pass still completes and the pending semantic job is reported;
+when a host agent is active, that agent consumes the chunks and completes the
+same submit/apply flow itself instead of waiting for an API key.
 
 Before Pass 3, optional converters turn supported pointer/binary formats into
 Markdown sidecars under `graphify-out/converted/`. Office files (`.docx`,
@@ -27,7 +34,15 @@ Markdown sidecars under `graphify-out/converted/`. Office files (`.docx`,
 
 Communities are found using the [Leiden algorithm](https://www.nature.com/articles/s41598-019-41695-z) — a graph-clustering method that groups nodes by edge density. Nodes with many connections between them end up in the same community.
 
-**No embeddings needed.** The semantic similarity edges that Claude extracts (`semantically_similar_to`) are already in the graph, so they influence community shape directly. The graph structure is the similarity signal — there's no separate embedding step or vector database.
+**Embeddings are optional, not automatic.** Graph topology and extracted
+relationships remain the default signal for communities and retrieval. When a
+natural-language corpus benefits from semantic similarity, a client can build
+the versioned float32 sidecar with `embeddings prepare/submit/apply`, or an
+operator can explicitly select the local Ollama adapter. `query --strategy
+auto` only uses a fingerprint-matching index and otherwise reports the
+graph+lexical fallback. Use `benchmark retrieval` with labelled cases before
+changing that default; unavailable embeddings are reported as incomplete, not
+as zero-quality results.
 
 ---
 
@@ -76,7 +91,7 @@ Code files are extracted in parallel using `ProcessPoolExecutor` — bypasses Py
 
 ## SHA256 cache
 
-Every extracted file is fingerprinted by content hash. Re-runs skip unchanged files entirely — only new or modified files go through extraction again. The cache lives in `graphify-out/cache/`.
+Every extracted file is fingerprinted by content hash. Re-runs skip unchanged files entirely — only new or modified files go through extraction again. The cache lives in `graphify-out/cache/`. Client-applied semantic results update the same semantic cache and incremental manifest when the source root is supplied, so the next incremental run does not dispatch unchanged chunks again.
 
 ---
 

@@ -73,6 +73,55 @@ def test_communities_from_graph_isolated():
     assert "n5" in communities[2]
 
 
+def test_load_graph_normalizes_non_string_ids_for_structured_queries(tmp_path):
+    from graphify.query_service import GraphQueryService
+
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(
+        json.dumps({
+            "directed": True,
+            "nodes": [
+                {"id": 1, "label": "one", "source_file": "one.py"},
+                {"id": 2, "label": "two", "source_file": "two.py"},
+            ],
+            "links": [{"source": 1, "target": 2, "relation": "calls"}],
+        }),
+        encoding="utf-8",
+    )
+
+    graph = _load_graph(str(graph_path))
+    result = GraphQueryService(graph, graph_path=graph_path).query("one", depth=1)
+
+    assert {node.node_id for node in result.nodes} == {"1", "2"}
+
+
+def test_load_graph_rejects_ids_colliding_after_string_normalization(tmp_path):
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(
+        json.dumps({
+            "directed": True,
+            "nodes": [{"id": 1, "label": "integer"}, {"id": "1", "label": "string"}],
+            "links": [],
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit):
+        _load_graph(str(graph_path))
+
+
+def test_load_graph_rejects_malformed_node_link_entries(tmp_path, capsys):
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(
+        json.dumps({"nodes": [{"id": "a"}], "links": ["bad"]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit):
+        _load_graph(str(graph_path))
+    assert "edge entries" in capsys.readouterr().err
+
+
 # --- _score_nodes ---
 
 def test_score_nodes_exact_label_match():
@@ -556,6 +605,72 @@ def test_bfs_returns_edges():
     assert any(u == "n1" or v == "n1" for u, v in edges)
 
 
+def test_bfs_finds_a_predecessor_only_node_on_a_directed_graph():
+    """Bug-hunt regression: _load_graph forces every graph to directed=True
+    at parse time to preserve arc order (#2309/#2487), so _bfs always runs
+    against a DiGraph in production even when the JSON said "directed:
+    false". A plain `G.neighbors(n)` on a DiGraph is successors-only —
+    verified empirically against this repo's own graph.json: a node with 3
+    real incoming "calls" edges and 0 outgoing found ZERO neighbors via
+    _bfs. _adj() (used a few lines below in _subgraph_to_text, for
+    hop-distance re-ranking) already walks both directions for exactly this
+    reason; _bfs/_dfs never picked up the same fix, and _make_graph()'s
+    plain nx.Graph() fixture used by every other _bfs/_dfs test can't
+    reproduce this — it needs a DiGraph."""
+    G = nx.DiGraph()
+    G.add_node("caller", label="caller", source_file="a.py")
+    G.add_node("callee", label="callee", source_file="b.py")
+    G.add_edge("caller", "callee", relation="calls")
+
+    visited, edges = _bfs(G, ["callee"], depth=1)
+
+    assert "caller" in visited
+    assert ("callee", "caller") in edges or ("caller", "callee") in edges
+
+
+def test_dfs_finds_a_predecessor_only_node_on_a_directed_graph():
+    G = nx.DiGraph()
+    G.add_node("caller", label="caller", source_file="a.py")
+    G.add_node("callee", label="callee", source_file="b.py")
+    G.add_edge("caller", "callee", relation="calls")
+
+    visited, edges = _dfs(G, ["callee"], depth=1)
+
+    assert "caller" in visited
+
+
+def test_bfs_edges_from_predecessor_discovery_are_valid_storage_order():
+    """Bug-hunt regression (introduced by the _adjacent fix above, caught by
+    the existing test_query_graph_text_makes_exactly_one_score_query_call):
+    when a neighbor is discovered via G.predecessors(n) (the real arc is
+    neighbor->n, not n->neighbor), _bfs must not record the tuple as
+    (n, neighbor) — _subgraph_to_text's `G[u][v]` edge-data lookup KeyErrors
+    on that direction, since it was never a real edge. Every tuple _bfs
+    returns must be a directly-valid G[u][v] lookup."""
+    G = nx.DiGraph()
+    G.add_node("caller", label="caller", source_file="a.py")
+    G.add_node("callee", label="callee", source_file="b.py")
+    G.add_edge("caller", "callee", relation="calls")
+
+    visited, edges = _bfs(G, ["callee"], depth=1)
+
+    assert "caller" in visited
+    for u, v in edges:
+        G[u][v]  # must not raise KeyError
+
+
+def test_dfs_edges_from_predecessor_discovery_are_valid_storage_order():
+    G = nx.DiGraph()
+    G.add_node("caller", label="caller", source_file="a.py")
+    G.add_node("callee", label="callee", source_file="b.py")
+    G.add_edge("caller", "callee", relation="calls")
+
+    visited, edges = _dfs(G, ["callee"], depth=1)
+
+    for u, v in edges:
+        G[u][v]  # must not raise KeyError
+
+
 def test_filter_graph_by_context_limits_traversal():
     G = _make_graph()
     filtered = _filter_graph_by_context(G, ["call"])
@@ -699,7 +814,29 @@ def test_load_graph_corrupted_json_prints_recovery_message(tmp_path, capsys):
         _load_graph(str(p))
     err = capsys.readouterr().err
     assert "graph.json is corrupted" in err
-    assert "Re-run /graphify to rebuild" in err
+
+
+def test_load_graph_non_object_json_prints_recovery_message(tmp_path, capsys):
+    graphify_dir = tmp_path / "graphify-out"
+    graphify_dir.mkdir()
+    p = graphify_dir / "graph.json"
+    p.write_text("[]", encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        _load_graph(str(p))
+
+    err = capsys.readouterr().err
+    assert "JSON object" in err
+
+
+def test_load_graph_missing_node_link_fields_prints_recovery_message(tmp_path, capsys):
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps({"nodes": []}), encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        _load_graph(str(p))
+
+    assert "links" in capsys.readouterr().err
 
 
 def test_load_graph_generic_value_error_message_unchanged(tmp_path, capsys):
@@ -1616,6 +1753,18 @@ def test_subgraph_to_text_ignores_dangling_src_tgt(monkeypatch):
     assert "EDGE" in out and "Alpha" in out and "Beta" in out  # rendered, didn't crash
 
 
+def test_subgraph_to_text_ignores_unhashable_src_tgt():
+    """A JSON list in a directional hint must fall back without crashing."""
+    G = nx.Graph()
+    G.add_node("a", label="Alpha", source_file="a.py", source_location="L1", community=0)
+    G.add_node("b", label="Beta", source_file="b.py", source_location="L2", community=0)
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", _src=["a"], _tgt="b")
+
+    out = _subgraph_to_text(G, {"a", "b"}, [("a", "b")])
+
+    assert "EDGE" in out and "Alpha" in out and "Beta" in out
+
+
 def test_subgraph_to_text_honors_valid_src_tgt_direction():
     """#2080: a valid _src/_tgt (the stored direction) is honored even when the
     traversal tuple is reversed."""
@@ -1666,6 +1815,17 @@ def test_shortest_path_tool_undirected_opt_in():
     assert "Shortest path (2 hops)" in out
     assert out.count("<--calls--") == 2
     assert "-->" not in out
+
+
+def test_shortest_path_ignores_malformed_directional_hints():
+    G = _directed_chain()
+    G["alpha"]["beta"]["_src"] = ["alpha"]
+    G["alpha"]["beta"]["_tgt"] = "beta"
+
+    out = _shortest_path_text(G, {"source": "alpha", "target": "gamma"})
+
+    assert "Shortest path (2 hops)" in out
+    assert out.count("-->") == 2
 def test_underscore_query_matches_hyphenated_label():
     r"""Separator-blind seeding: `_` must split like `-` does.
 

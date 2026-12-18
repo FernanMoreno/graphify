@@ -1006,10 +1006,10 @@ def _sanitize_fragment(parsed: dict) -> dict:
     # the shared coercion at this parse chokepoint keeps the cache clean.
     hyperedges = parsed.get("hyperedges")
     if hyperedges:
-        from graphify.build import _coerce_hyperedge_member_refs
+        from graphify.graph_schema import coerce_hyperedge_member_refs
         for he in hyperedges:
             if isinstance(he.get("nodes"), list):
-                he["nodes"] = _coerce_hyperedge_member_refs(he, he["nodes"])
+                he["nodes"] = coerce_hyperedge_member_refs(he, he["nodes"])
     return parsed
 
 

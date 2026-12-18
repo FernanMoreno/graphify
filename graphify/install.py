@@ -741,6 +741,22 @@ def _refuse_to_modify(settings_path: Path) -> "NoReturn":
         file=sys.stderr,
     )
     sys.exit(1)
+
+
+def _read_json_object_best_effort(path: Path) -> dict | None:
+    """Read an optional JSON object without making uninstallers crash.
+
+    Uninstall is intentionally fail-open for an absent or damaged third-party
+    config: the graphify-owned files can still be removed, but the user's
+    settings must never be replaced or partially rewritten.
+    """
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, RecursionError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _read_settings_for_merge(settings_path: Path) -> dict:
     """Load an existing settings/hooks JSON file for a read-modify-write merge.
 
@@ -755,7 +771,7 @@ def _read_settings_for_merge(settings_path: Path) -> dict:
         return {}
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError):
         settings = None
     if not isinstance(settings, dict):
         _refuse_to_modify(settings_path)
@@ -770,7 +786,7 @@ def _write_settings_with_backup(settings_path: Path, settings: dict) -> None:
     """
     output = json.dumps(settings, indent=2)
     if settings_path.exists():
-        if settings_path.read_text(encoding="utf-8") == output:
+        if settings_path.read_text(encoding="utf-8-sig") == output:
             return
         backup = settings_path.with_name(settings_path.name + ".graphify-bak")
         shutil.copy2(settings_path, backup)
@@ -795,11 +811,15 @@ def _uninstall_gemini_hook(project_dir: Path) -> None:
     settings_path = project_dir / ".gemini" / "settings.json"
     if not settings_path.exists():
         return
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    settings = _read_json_object_best_effort(settings_path)
+    if settings is None:
         return
-    before_tool = settings.get("hooks", {}).get("BeforeTool", [])
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    before_tool = hooks.get("BeforeTool", [])
+    if not isinstance(before_tool, list):
+        return
     filtered = [h for h in before_tool if "graphify" not in str(h)]
     if len(filtered) == len(before_tool):
         return
@@ -1256,7 +1276,7 @@ def _load_json_like(config_file: Path) -> dict:
         if config_file.suffix == ".jsonc":
             raw = _strip_json_comments(raw)
         loaded = json.loads(raw)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, RecursionError, json.JSONDecodeError):
         return {}
     return loaded if isinstance(loaded, dict) else {}
 def _kilo_config_path(project_dir: Path) -> Path:
@@ -1365,15 +1385,11 @@ def _install_opencode_plugin(project_dir: Path) -> None:
     print(f"  {_OPENCODE_PLUGIN_PATH}  ->  tool.execute.before hook written")
 
     config_file = project_dir / _OPENCODE_CONFIG_PATH
-    if config_file.exists():
-        try:
-            config = json.loads(config_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            config = {}
-    else:
-        config = {}
+    config = _read_settings_for_merge(config_file)
 
     plugins = config.setdefault("plugin", [])
+    if not isinstance(plugins, list):
+        _refuse_to_modify(config_file)
     entry = _OPENCODE_PLUGIN_PATH.as_posix()
     if entry not in plugins:
         plugins.append(entry)
@@ -1391,11 +1407,12 @@ def _uninstall_opencode_plugin(project_dir: Path) -> None:
     config_file = project_dir / _OPENCODE_CONFIG_PATH
     if not config_file.exists():
         return
-    try:
-        config = json.loads(config_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    config = _read_json_object_best_effort(config_file)
+    if config is None:
         return
     plugins = config.get("plugin", [])
+    if not isinstance(plugins, list):
+        return
     entry = _OPENCODE_PLUGIN_PATH.as_posix()
     if entry in plugins:
         plugins.remove(entry)
@@ -1483,13 +1500,19 @@ def _uninstall_codex_hook(project_dir: Path) -> None:
     hooks_path = project_dir / ".codex" / "hooks.json"
     if not hooks_path.exists():
         return
-    try:
-        existing = json.loads(hooks_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    existing = _read_json_object_best_effort(hooks_path)
+    if existing is None:
         return
-    pre_tool = existing.get("hooks", {}).get("PreToolUse", [])
+    hooks = existing.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    pre_tool = hooks.get("PreToolUse", [])
+    if not isinstance(pre_tool, list):
+        return
     filtered = [h for h in pre_tool if "graphify" not in str(h)]
-    existing["hooks"]["PreToolUse"] = filtered
+    if len(filtered) == len(pre_tool):
+        return
+    hooks["PreToolUse"] = filtered
     hooks_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     print(f"  .codex/hooks.json  ->  PreToolUse hook removed")
 def _agents_install(project_dir: Path, platform: str, project: bool = False) -> None:
@@ -1793,15 +1816,26 @@ def _strip_graphify_hook(settings_path: Path) -> None:
     """Drop graphify PreToolUse hooks from a single Claude settings file, if present."""
     if not settings_path.exists():
         return
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    settings = _read_json_object_best_effort(settings_path)
+    if settings is None:
         return
-    pre_tool = settings.get("hooks", {}).get("PreToolUse", [])
-    filtered = [h for h in pre_tool if not (h.get("matcher") in ("Glob|Grep", "Bash", "Bash|Grep", "Read|Glob") and "graphify" in str(h))]
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    pre_tool = hooks.get("PreToolUse", [])
+    if not isinstance(pre_tool, list):
+        return
+    filtered = [
+        h for h in pre_tool
+        if not (
+            isinstance(h, dict)
+            and h.get("matcher") in ("Glob|Grep", "Bash", "Bash|Grep", "Read|Glob")
+            and "graphify" in str(h)
+        )
+    ]
     if len(filtered) == len(pre_tool):
         return
-    settings["hooks"]["PreToolUse"] = filtered
+    hooks["PreToolUse"] = filtered
     settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"  .claude/{settings_path.name}  ->  PreToolUse hook removed")
 def uninstall_all(project_dir: Path | None = None, purge: bool = False) -> None:
@@ -1965,15 +1999,26 @@ def _uninstall_codebuddy_hook(project_dir: Path) -> None:
     settings_path = project_dir / ".codebuddy" / "settings.json"
     if not settings_path.exists():
         return
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    settings = _read_json_object_best_effort(settings_path)
+    if settings is None:
         return
-    pre_tool = settings.get("hooks", {}).get("PreToolUse", [])
-    filtered = [h for h in pre_tool if not (h.get("matcher") in ("Glob|Grep", "Bash", "Bash|Grep", "Read|Glob") and "graphify" in str(h))]
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    pre_tool = hooks.get("PreToolUse", [])
+    if not isinstance(pre_tool, list):
+        return
+    filtered = [
+        h for h in pre_tool
+        if not (
+            isinstance(h, dict)
+            and h.get("matcher") in ("Glob|Grep", "Bash", "Bash|Grep", "Read|Glob")
+            and "graphify" in str(h)
+        )
+    ]
     if len(filtered) == len(pre_tool):
         return
-    settings["hooks"]["PreToolUse"] = filtered
+    hooks["PreToolUse"] = filtered
     settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"  .codebuddy/settings.json  ->  PreToolUse hook removed")
 def codebuddy_uninstall(project_dir: Path | None = None, *, project: bool = False, remove_user_skill: bool | None = None) -> None:

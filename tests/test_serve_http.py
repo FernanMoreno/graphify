@@ -415,6 +415,39 @@ def _ambiguous_graph_file(tmp_path: Path) -> str:
     return str(p)
 
 
+def test_query_graph_structured_reuses_the_already_loaded_graph(tmp_path, monkeypatch):
+    """Bug-hunt regression: query_graph_structured used to construct a fresh
+    GraphQueryService.from_path(active_graph_path), independently re-reading
+    and re-parsing graph.json from disk — even though call_tool's dispatcher
+    already loaded/cached G for this exact request via _select_graph a
+    moment earlier (measured: 0.42s of pure load+fingerprint per call on a
+    real repo graph, entirely avoidable). GraphQueryService.from_path must
+    never be called for this tool; the handler reuses G directly."""
+    from graphify.query_service import GraphQueryService
+
+    calls = []
+    original_from_path = GraphQueryService.from_path.__func__
+
+    def counting_from_path(cls, graph_path):
+        calls.append(graph_path)
+        return original_from_path(cls, graph_path)
+
+    monkeypatch.setattr(GraphQueryService, "from_path", classmethod(counting_from_path))
+
+    app = serve_mod._build_http_app(_graph_file(tmp_path), json_response=True)
+    with _client(app) as client:
+        headers = _init_session(client)
+        result = _call_tool(
+            client, headers, "query_graph_structured",
+            {"question": "Alpha", "depth": 1, "limit": 10}, rid=2,
+        )
+
+    data = json.loads(result)
+    assert {n["node_id"] for n in data["nodes"]} == {"a", "b"}
+    assert len(data["edges"]) == 1
+    assert calls == []
+
+
 def test_get_node_and_get_neighbors_agree_on_ambiguous_label(tmp_path):
     """ADR-0001 finding 1: get_node must not silently return a G.nodes()
     iteration-order match for a hub name while get_neighbors reports the same

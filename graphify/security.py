@@ -15,6 +15,11 @@ from typing import Any
 import ipaddress
 import socket
 
+from graphify.graph_limits import (
+    DEFAULT_GRAPH_FILE_BYTES,
+    enforce_graph_file_size_cap,
+    max_graph_file_bytes,
+)
 from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME
 
 _ALLOWED_SCHEMES = {"http", "https"}
@@ -29,7 +34,7 @@ _MAX_TEXT_BYTES  = 10_485_760   # 10 MB hard cap for HTML / text
 # discoverable and so existing callers/tests that reference it directly keep
 # working; the effective cap is resolved at call time by
 # ``_max_graph_file_bytes`` (which lets ``GRAPHIFY_MAX_GRAPH_BYTES`` override it).
-_MAX_GRAPH_FILE_BYTES = 512 * 1024 * 1024   # 512 MiB
+_MAX_GRAPH_FILE_BYTES = DEFAULT_GRAPH_FILE_BYTES   # 512 MiB
 
 
 def _max_graph_file_bytes() -> int:
@@ -46,24 +51,7 @@ def _max_graph_file_bytes() -> int:
     Read fresh on every call so the env var can be set before import and still
     take effect.
     """
-    raw = os.environ.get("GRAPHIFY_MAX_GRAPH_BYTES", "").strip()
-    if not raw:
-        return _MAX_GRAPH_FILE_BYTES
-    text = raw.upper()
-    multiplier = 1
-    if text.endswith("GB"):
-        multiplier = 1024 * 1024 * 1024
-        text = text[:-2].strip()
-    elif text.endswith("MB"):
-        multiplier = 1024 * 1024
-        text = text[:-2].strip()
-    try:
-        value = int(text)
-    except ValueError:
-        return _MAX_GRAPH_FILE_BYTES
-    if value <= 0:
-        return _MAX_GRAPH_FILE_BYTES
-    return value * multiplier
+    return max_graph_file_bytes(_MAX_GRAPH_FILE_BYTES)
 
 # AWS metadata, link-local, and common cloud metadata endpoints
 _BLOCKED_HOSTS = {"metadata.google.internal", "metadata.google.com"}
@@ -108,37 +96,45 @@ def validate_url(url: str) -> str:
     IP ranges (127.x, 10.x, 169.254.x, etc.) and cloud metadata endpoints
     to prevent SSRF in cloud environments.
     """
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        hostname = parsed.hostname
+        # Accessing .port validates numeric/range syntax even when the caller
+        # does not need to use the port directly.
+        _ = parsed.port
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed URL: {url!r}") from exc
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
         raise ValueError(
             f"Blocked URL scheme '{parsed.scheme}' - only http and https are allowed. "
             f"Got: {url!r}"
         )
 
-    hostname = parsed.hostname
-    if hostname:
-        # Block known cloud metadata hostnames
-        if hostname.lower() in _BLOCKED_HOSTS:
-            raise ValueError(
-                f"Blocked cloud metadata endpoint '{hostname}'. "
-                f"Got: {url!r}"
-            )
+    if not hostname:
+        raise ValueError(f"Malformed URL: HTTP(S) URL has no hostname: {url!r}")
 
-        # Resolve hostname and block private/reserved IP ranges
-        try:
-            infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-            for info in infos:
-                addr = info[4][0]
-                ip = ipaddress.ip_address(addr)
-                if _ip_is_blocked(ip):
-                    raise ValueError(
-                        f"Blocked private/internal IP {addr} (resolved from '{hostname}'). "
-                        f"Got: {url!r}"
-                    )
-        except socket.gaierror as exc:
-            raise ValueError(
-                f"DNS resolution failed for '{hostname}': {exc}. Got: {url!r}"
-            ) from exc
+    # Block known cloud metadata hostnames
+    if hostname.lower() in _BLOCKED_HOSTS:
+        raise ValueError(
+            f"Blocked cloud metadata endpoint '{hostname}'. "
+            f"Got: {url!r}"
+        )
+
+    # Resolve hostname and block private/reserved IP ranges
+    try:
+        infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            ip = ipaddress.ip_address(addr)
+            if _ip_is_blocked(ip):
+                raise ValueError(
+                    f"Blocked private/internal IP {addr} (resolved from '{hostname}'). "
+                    f"Got: {url!r}"
+                )
+    except socket.gaierror as exc:
+        raise ValueError(
+            f"DNS resolution failed for '{hostname}': {exc}. Got: {url!r}"
+        ) from exc
 
     return url
 
@@ -370,17 +366,7 @@ def check_graph_file_size_cap(path: Path) -> None:
         ValueError - file size exceeds the cap. The message includes the
         observed size, the cap, and how to raise the limit.
     """
-    cap = _max_graph_file_bytes()
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return
-    if size > cap:
-        raise ValueError(
-            f"graph file {path} is {size:_d} bytes, exceeds {cap:_d}-byte cap\n"
-            f"(set GRAPHIFY_MAX_GRAPH_BYTES=<bytes> or "
-            f"GRAPHIFY_MAX_GRAPH_BYTES=<N>GB to raise the limit)"
-        )
+    enforce_graph_file_size_cap(path, cap=_max_graph_file_bytes())
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +397,7 @@ def sanitize_label(text: str | None) -> str:
 
 _METADATA_MAX_VALUE_LEN = 512
 _METADATA_MAX_LIST_ITEMS = 50
+_METADATA_MAX_DEPTH = 32
 
 
 def _sanitize_metadata_string(value: object) -> str:
@@ -422,23 +409,30 @@ def _sanitize_metadata_string(value: object) -> str:
     return text  # html is imported at module level (line 5)
 
 
-def _sanitize_metadata_value(value: object) -> object:
+def _sanitize_metadata_value(value: object, *, _depth: int = 0) -> object:
     """Sanitize a metadata value while preserving simple JSON-compatible types."""
+    if _depth >= _METADATA_MAX_DEPTH and isinstance(value, (dict, list, tuple)):
+        return _sanitize_metadata_string("[nested metadata omitted]")
     if isinstance(value, bool):
         # bool is a subclass of int — must be checked first to avoid coercion.
         return value
     if isinstance(value, str):
         return _sanitize_metadata_string(value)
     if isinstance(value, dict):
-        return sanitize_metadata(value)
+        return sanitize_metadata(value, _depth=_depth)
     if isinstance(value, (list, tuple)):
-        return [_sanitize_metadata_value(item) for item in value[:_METADATA_MAX_LIST_ITEMS]]
+        return [
+            _sanitize_metadata_value(item, _depth=_depth + 1)
+            for item in value[:_METADATA_MAX_LIST_ITEMS]
+        ]
     if isinstance(value, (int, float)) or value is None:
         return value
     return _sanitize_metadata_string(value)
 
 
-def sanitize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, object]:
+def sanitize_metadata(
+    metadata: Mapping[str, Any] | None, *, _depth: int = 0
+) -> dict[str, object]:
     """Sanitize metadata keys and values before graph export.
 
     Metadata is less constrained than node labels: it can contain nested
@@ -456,5 +450,5 @@ def sanitize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, object]:
         clean_key = _sanitize_metadata_string(key)
         if not clean_key:
             continue
-        result[clean_key] = _sanitize_metadata_value(value)
+        result[clean_key] = _sanitize_metadata_value(value, _depth=_depth + 1)
     return result

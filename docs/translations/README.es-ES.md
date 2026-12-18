@@ -131,6 +131,9 @@ Después de construir un grafo, ejecuta esto una vez en tu proyecto:
 graphify hook install              # instalar hooks de Git
 graphify update ./src              # re-extraer archivos de código, sin LLM
 graphify watch ./src               # actualización automática del grafo
+graphify watch ./src --ui                          # sirve el grafo por HTTP local con recarga automática del navegador
+graphify watch ./src --ui --port 3000               # puerto personalizado (por defecto 8000)
+graphify watch ./src --ui --no-open                 # no abrir el navegador automáticamente
 ```
 
 ## Qué obtienes

@@ -244,6 +244,8 @@ def fetch_pr_files(number: int, repo: str | None = None) -> list[str]:
 
 def _path_match(graph_src: str, pr_file: str) -> bool:
     """True if graph_src and pr_file refer to the same file (path-boundary safe)."""
+    if not isinstance(graph_src, str) or not isinstance(pr_file, str):
+        return False
     if graph_src == pr_file:
         return True
     return graph_src.endswith("/" + pr_file) or pr_file.endswith("/" + graph_src)
@@ -259,7 +261,8 @@ def compute_pr_impact(files: list[str], G: "nx.Graph") -> tuple[list[int], int]:
     file_comms: dict[str, set[int]] = {}
     file_count: dict[str, int] = {}
     for _, data in G.nodes(data=True):
-        src = data.get("source_file") or ""
+        raw_src = data.get("source_file")
+        src = str(raw_src) if raw_src else ""
         if not src:
             continue
         if src not in file_comms:
@@ -267,7 +270,10 @@ def compute_pr_impact(files: list[str], G: "nx.Graph") -> tuple[list[int], int]:
             file_count[src] = 0
         c = data.get("community")
         if c is not None:
-            file_comms[src].add(int(c))
+            try:
+                file_comms[src].add(int(c))
+            except (TypeError, ValueError):
+                pass
         file_count[src] += 1
 
     comms: set[int] = set()
@@ -330,21 +336,33 @@ def _load_graph_json(graph_path: Path) -> dict | None:
     from graphify.security import check_graph_file_size_cap
     try:
         check_graph_file_size_cap(graph_path)
-        return json.loads(graph_path.read_text(encoding="utf-8"))
+        data = json.loads(graph_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except (json.JSONDecodeError, OSError, ValueError):
         return None
 
 
 def build_community_labels(data: dict, top_n: int = 4) -> dict[int, list[str]]:
     """Return {community_id: [top_labels]} extracted from graph node data."""
+    if top_n <= 0:
+        return {}
     comm_labels: dict[int, list[str]] = defaultdict(list)
-    for node in data.get("nodes", []):
+    nodes = data.get("nodes", [])
+    if not isinstance(nodes, list):
+        return {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
         c = node.get("community")
         if c is None:
             continue
         label = node.get("label") or node.get("id") or ""
         if label:
-            comm_labels[int(c)].append(label)
+            try:
+                cid = int(c)
+            except (TypeError, ValueError):
+                continue
+            comm_labels[cid].append(str(label))
     return {c: labels[:top_n] for c, labels in comm_labels.items()}
 
 
@@ -359,8 +377,14 @@ def attach_graph_impact(
     # Build file → {community, node_count} index
     file_to_communities: dict[str, set[int]] = {}
     file_to_nodes: dict[str, int] = {}
-    for node in data.get("nodes", []):
-        src = node.get("source_file") or ""
+    nodes = data.get("nodes", [])
+    if not isinstance(nodes, list):
+        return {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        raw_src = node.get("source_file")
+        src = str(raw_src) if raw_src else ""
         if not src:
             continue
         comm = node.get("community")
@@ -368,7 +392,10 @@ def attach_graph_impact(
             file_to_communities[src] = set()
             file_to_nodes[src] = 0
         if comm is not None:
-            file_to_communities[src].add(int(comm))
+            try:
+                file_to_communities[src].add(int(comm))
+            except (TypeError, ValueError):
+                pass
         file_to_nodes[src] += 1
 
     # Fetch diffs concurrently — gh pr diff is the bottleneck (network I/O)

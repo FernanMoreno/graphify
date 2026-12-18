@@ -30,6 +30,21 @@ def test_read_google_shortcut_extracts_id_from_url(tmp_path):
     assert metadata["resource_key"] == "key-1"
 
 
+def test_read_google_shortcut_rejects_non_object_json(tmp_path):
+    shortcut = tmp_path / "Broken.gdoc"
+    shortcut.write_text("[]", encoding="utf-8")
+
+    import pytest
+    with pytest.raises(RuntimeError, match="JSON object"):
+        gw.read_google_shortcut(shortcut)
+
+
+def test_google_workspace_yaml_escapes_control_and_line_separator_chars():
+    escaped = gw._safe_yaml_str('a\\b"c\n\r\t\0\x1f\u2028\u2029')
+
+    assert escaped == r'a\\b\"c\n\r\t\0\x1f\L\P'
+
+
 def test_convert_gdoc_to_markdown_sidecar(tmp_path, monkeypatch):
     shortcut = tmp_path / "Planning.gdoc"
     shortcut.write_text(

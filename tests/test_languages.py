@@ -2,6 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 import pytest
+from tests.helpers import labels_list as _labels
 from graphify.extract import (
     extract_java, extract_c, extract_cpp, extract_ruby,
     extract_csharp, extract_kotlin, extract_scala, extract_php,
@@ -27,9 +28,6 @@ _needs_commonlisp = pytest.mark.skipif(
     reason="tree-sitter-commonlisp not installed (optional [commonlisp] extra)",
 )
 
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
 
 def _relations(r):
     return {e["relation"] for e in r["edges"]}

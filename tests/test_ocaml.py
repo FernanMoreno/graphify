@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.helpers import labels_set as _labels
 
 pytest.importorskip("tree_sitter_ocaml")
 
@@ -14,10 +15,6 @@ def _write(tmp_path: Path, name: str, body: str) -> Path:
     p = tmp_path / name
     p.write_text(body, encoding="utf-8")
     return p
-
-
-def _labels(r) -> set[str]:
-    return {n["label"] for n in r["nodes"]}
 
 
 def _rel_pairs(r, relation: str) -> set[tuple[str, str]]:

@@ -111,6 +111,21 @@ def test_load_memory_docs_missing_dir_is_empty(tmp_path):
     assert load_memory_docs(tmp_path / "nope") == []
 
 
+def test_reflect_graph_sidecars_with_valid_json_wrong_shapes_are_best_effort(tmp_path):
+    from graphify.reflect import _build_id_label_maps, _load_known_nodes, _load_node_community
+
+    graph = tmp_path / "graph.json"
+    analysis = tmp_path / "analysis.json"
+    labels = tmp_path / "labels.json"
+    graph.write_text("[]", encoding="utf-8")
+    analysis.write_text("[]", encoding="utf-8")
+    labels.write_text("[]", encoding="utf-8")
+
+    assert _load_node_community(graph, analysis, labels) is None
+    assert _load_known_nodes(graph) is None
+    assert _build_id_label_maps(graph) == ({}, {}, {})
+
+
 def _write_raw_doc(mem: Path, filename: str, date: str, *, outcome="dead_end",
                    question="q", nodes=None):
     """Write a memory doc with a controlled date so ordering is deterministic to assert."""

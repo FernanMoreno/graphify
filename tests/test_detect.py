@@ -3,7 +3,7 @@ import subprocess
 import unicodedata
 import pytest
 from pathlib import Path
-from graphify.detect import classify_file, count_words, detect, detect_incremental, save_manifest, FileType, _looks_like_paper, _is_ignored, _load_graphifyignore, _is_sensitive
+from graphify.detect import classify_file, count_words, detect, detect_incremental, save_manifest, FileType, _looks_like_paper, _is_ignored, _load_graphifyignore, _is_sensitive, _record_walk_error
 from graphify import detect as detect_mod
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -78,6 +78,15 @@ def test_detect_finds_fixtures():
     assert result["total_files"] >= 2
     assert "code" in result["files"]
     assert "document" in result["files"]
+
+def test_detect_rejects_file_root_instead_of_silently_finding_nothing(tmp_path: Path):
+    """BUGS.md B-001: os.walk(root) enumerates nothing when root is a file,
+    so `detect(Path("some/file.md"))` used to return a 0-file result instead
+    of an error."""
+    target = tmp_path / "single.md"
+    target.write_text("# Just one file\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="directory"):
+        detect(target)
 
 def test_detect_warns_small_corpus():
     result = detect(FIXTURES)
@@ -3441,3 +3450,24 @@ def test_globstar_matcher_leaves_no_reference_cycle():
     finally:
         gc.enable()
     assert collected == 0, f"globstar matcher leaked {collected} cyclic objects per run"
+
+
+# --- Unit tests for detect()'s decomposed walk-error handler (specs/005-detect-closures) ---
+
+def test_record_walk_error_appends_message_and_prints_warning(capsys):
+    walk_errors: list[str] = []
+    err = OSError("Permission denied")
+    err.filename = "/some/dir"
+    _record_walk_error(err, walk_errors)
+    assert walk_errors == [f"/some/dir: {err}"]
+    captured = capsys.readouterr()
+    assert "could not scan /some/dir" in captured.err
+    assert "missing from this run's enumeration" in captured.err
+
+
+def test_record_walk_error_falls_back_to_unknown_without_filename(capsys):
+    walk_errors: list[str] = []
+    err = OSError("generic failure")  # no .filename attribute set
+    _record_walk_error(err, walk_errors)
+    assert walk_errors == [f"<unknown>: {err}"]
+    assert "could not scan <unknown>" in capsys.readouterr().err

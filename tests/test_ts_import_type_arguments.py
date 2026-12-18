@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 from graphify.extract import extract
+from tests.helpers import labels_set as _labels
 
 
 def _extract(tmp_path: Path, files: dict[str, str]):
@@ -28,10 +29,6 @@ def _extract(tmp_path: Path, files: dict[str, str]):
     finally:
         os.chdir(old)
     return r
-
-
-def _labels(r: dict) -> set[str]:
-    return {n["label"] for n in r["nodes"]}
 
 
 def _assert_silent(err: str):

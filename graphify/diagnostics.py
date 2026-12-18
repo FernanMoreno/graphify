@@ -171,8 +171,11 @@ def diagnose_extraction(
     # Code-typed semantic nodes the extractor could not verify against the source
     # it read (#1949): likely-inferred (or hallucinated) symbols surfaced from a
     # document. Count them so the flag on graph.json nodes is actually surfaced.
+    raw_nodes = extraction.get("nodes", [])
+    if not isinstance(raw_nodes, list):
+        raw_nodes = []
     unverified_node_count = sum(
-        1 for n in extraction.get("nodes", [])
+        1 for n in raw_nodes
         if isinstance(n, dict) and n.get("verification") == "unverified"
     )
 
@@ -285,7 +288,7 @@ def _read_json_file(path: str | Path) -> dict[str, Any]:
     check_graph_file_size_cap(json_path)
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeError, RecursionError, OSError) as exc:
         raise RuntimeError(
             f"Cannot parse {json_path}: {exc}. "
             "The file may be corrupted — re-run 'graphify extract'."

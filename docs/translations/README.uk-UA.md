@@ -507,6 +507,9 @@ graphify clone https://github.com/karpathy/nanoGPT
 graphify merge-graphs a.json b.json --out merged.json
 graphify --version                                    # вивести встановлену версію
 graphify watch ./src
+graphify watch ./src --ui
+graphify watch ./src --ui --port 3000
+graphify watch ./src --ui --no-open
 graphify check-update ./src
 graphify update ./src
 graphify update ./src --no-cluster  # пропустити рекластеризацію, записати лише сирий AST граф

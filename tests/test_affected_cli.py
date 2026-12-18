@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import networkx as nx
+import pytest
 from networkx.readwrite import json_graph
 
 import graphify.__main__ as mainmod
@@ -41,6 +42,26 @@ def test_affected_cli_reverse_traverses_impact_edges(monkeypatch, tmp_path, caps
     assert "re_exports" in out
     assert "app.py" in out
     assert "imports" in out
+
+
+def test_affected_loader_rejects_node_link_payload_without_nodes(tmp_path):
+    from graphify.affected import load_graph
+
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps({"links": []}), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="nodes"):
+        load_graph(path)
+
+
+def test_affected_loader_rejects_malformed_node_link_entries(tmp_path):
+    from graphify.affected import load_graph
+
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps({"nodes": [{"id": "a"}], "links": ["bad"]}), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="edge entries"):
+        load_graph(path)
 
 
 def test_affected_cli_relation_filter_limits_reverse_traversal(monkeypatch, tmp_path, capsys):
@@ -122,6 +143,21 @@ def test_affected_cli_loads_edges_keyed_graph(monkeypatch, tmp_path, capsys):
     assert "Affected nodes for Foo" in out
     assert "X()" in out
     assert "calls" in out
+
+
+def test_affected_loader_normalizes_numeric_node_ids(tmp_path):
+    from graphify.affected import affected_nodes, load_graph
+
+    graph = nx.DiGraph()
+    graph.add_node(1, label="caller", source_file="caller.py")
+    graph.add_node(2, label="callee", source_file="callee.py")
+    graph.add_edge(1, 2, relation="calls")
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(json_graph.node_link_data(graph, edges="links")), encoding="utf-8")
+
+    loaded = load_graph(path)
+    assert set(loaded.nodes()) == {"1", "2"}
+    assert [hit.node_id for hit in affected_nodes(loaded, "2")] == ["1"]
 
 
 def test_resolve_seed_bare_name_matches_callable_label():

@@ -51,6 +51,14 @@ Replace INPUT_PATH with the folder to watch. Behavior depends on what changed:
 
 Debounce (default 3s): waits until file activity stops before triggering, so a wave of parallel agent writes doesn't trigger a rebuild per file.
 
+Add `--ui` to also serve the graph over local HTTP with browser auto-reload — the open tab refreshes itself whenever a rebuild lands, instead of the user reopening `graph.html` by hand:
+
+```bash
+$(cat graphify-out/.graphify_python) -m graphify.watch INPUT_PATH --debounce 3 --ui
+```
+
+`--port N` picks the port (default 8000); `--no-open` skips the automatic browser launch (useful in a background/headless terminal).
+
 Press Ctrl+C to stop.
 
 For agentic workflows: run `--watch` in a background terminal. Code changes from agent waves are picked up automatically between waves. If agents are also writing docs or notes, you'll need a manual `/graphify --update` after those waves.

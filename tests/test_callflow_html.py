@@ -68,6 +68,20 @@ def test_write_callflow_html_creates_file_and_uses_report(tmp_path):
     assert "<script>alert(1)</script>" not in content
 
 
+def test_callflow_loader_reports_invalid_utf8_as_cli_error(tmp_path):
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_bytes(b"\xff")
+
+    from graphify.callflow_html import load_graph
+
+    try:
+        load_graph(graph_path)
+    except SystemExit as exc:
+        assert "invalid JSON" in str(exc)
+    else:
+        raise AssertionError("invalid UTF-8 graph must be rejected")
+
+
 def test_export_callflow_html_cli_creates_file(tmp_path):
     _make_graphify_out(tmp_path)
 
@@ -261,6 +275,26 @@ def test_load_graph_legacy_markers_override_arc_order(tmp_path):
     rows = generate_call_table_rows(b_node, edges, "en", edges, nodes)
     assert "alpha()" in rows, "B's Caller column should list alpha()"
     assert "External entry" not in rows
+
+
+def test_load_graph_ignores_invalid_direction_markers(tmp_path):
+    """Stale hand-edited _src/_tgt values must not create ghost endpoints."""
+    from graphify.callflow_html import load_graph
+
+    graph_path = _write_graph(
+        tmp_path,
+        nodes=[
+            {"id": "A", "label": "alpha()", "source_file": "src/a.py", "file_type": "code", "community": 0},
+            {"id": "B", "label": "beta()", "source_file": "src/b.py", "file_type": "code", "community": 0},
+        ],
+        links=[
+            {"source": "B", "target": "A", "_src": "ghost", "_tgt": "B", "relation": "calls"},
+        ],
+    )
+
+    _nodes, edges, _hyper, _meta = load_graph(graph_path)
+
+    assert [(edge["source"], edge["target"]) for edge in edges] == [("B", "A")]
 
 
 def test_call_table_counts_indirect_call_relation():

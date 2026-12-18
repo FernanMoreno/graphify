@@ -22,6 +22,7 @@ from graphify.security import (
     _MAX_TEXT_BYTES,
     _max_graph_file_bytes,
     _METADATA_MAX_LIST_ITEMS,
+    _METADATA_MAX_DEPTH,
     _METADATA_MAX_VALUE_LEN,
     _sanitize_metadata_string,
     _sanitize_metadata_value,
@@ -53,6 +54,16 @@ def test_validate_url_rejects_data():
 def test_validate_url_rejects_empty_scheme():
     with pytest.raises(ValueError):
         validate_url("//no-scheme.example.com")
+
+
+@pytest.mark.parametrize("url", [
+    "http:///etc/passwd",
+    "https://user@",
+    "http://example.com:99999",
+])
+def test_validate_url_rejects_malformed_http_origins(url):
+    with pytest.raises(ValueError):
+        validate_url(url)
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +464,24 @@ def test_sanitize_metadata_recursive_nested():
     assert items[3] is None
     assert items[4] is True
     assert out["scalar"] == 42
+
+
+def test_sanitize_metadata_caps_deep_or_cyclic_nesting():
+    # Untrusted metadata can be deeply nested or self-referential. Sanitizing it
+    # must remain bounded instead of raising RecursionError.
+    raw: dict[str, Any] = {}
+    for _ in range(2_000):
+        raw = {"nested": raw}
+
+    out = sanitize_metadata(raw)
+    depth = 0
+    current: object = out
+    while isinstance(current, dict):
+        depth += 1
+        current = current["nested"]
+
+    assert depth <= _METADATA_MAX_DEPTH
+    assert current == "[nested metadata omitted]"
 
 
 def test_sanitize_metadata_bool_not_coerced_to_int():

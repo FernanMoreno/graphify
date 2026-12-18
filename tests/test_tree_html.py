@@ -57,6 +57,19 @@ def test_build_tree_explicit_root_matching_nothing_raises():
         build_tree(graph, root="/abs/checkout/elsewhere")
 
 
+@pytest.mark.parametrize(
+    "graph",
+    [
+        [],
+        {"nodes": "not-a-list", "links": []},
+        {"nodes": [{"source_file": 42}], "links": []},
+    ],
+)
+def test_build_tree_rejects_malformed_graph_shapes(graph):
+    with pytest.raises(ValueError, match=r"graph file"):
+        build_tree(graph)
+
+
 def test_build_tree_error_names_a_repo_relative_sample():
     graph = _graph({"pkg/a.py": "func_a"})
     with pytest.raises(ValueError, match=r"repo-relative.*'pkg/a\.py'"):
@@ -93,6 +106,18 @@ def test_tree_cli_absolute_root_mismatch_exits_1(tmp_path):
     assert "Traceback" not in r.stderr, r.stderr
     assert "wrote" not in r.stdout, r.stdout
     assert not (tmp_path / "graphify-out" / "GRAPH_TREE.html").exists()
+
+
+@pytest.mark.parametrize("payload", [[], {"nodes": "not-a-list"}])
+def test_tree_cli_malformed_graph_exits_without_traceback(tmp_path, payload):
+    graph_path = tmp_path / "bad.json"
+    graph_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    r = _run(["tree", "--graph", str(graph_path)], tmp_path)
+
+    assert r.returncode == 1
+    assert "error:" in r.stderr
+    assert "Traceback" not in r.stderr
 
 
 def test_tree_cli_default_root_succeeds(tmp_path):

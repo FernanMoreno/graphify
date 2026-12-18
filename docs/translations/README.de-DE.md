@@ -141,6 +141,9 @@ Nach dem Erstellen eines Graphen, führe dies einmal in deinem Projekt aus:
 graphify hook install              # Git-Hooks installieren
 graphify update ./src              # Code-Dateien neu extrahieren, kein LLM benötigt
 graphify watch ./src               # Graphen bei Änderungen automatisch aktualisieren
+graphify watch ./src --ui                          # Graph über lokalen HTTP-Server bereitstellen, Browser lädt bei Rebuild automatisch neu
+graphify watch ./src --ui --port 3000               # eigener Port (Standard 8000)
+graphify watch ./src --ui --no-open                 # Browser nicht automatisch öffnen
 ```
 
 ## Was du bekommst

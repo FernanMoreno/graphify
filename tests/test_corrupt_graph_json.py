@@ -28,6 +28,24 @@ def test_build_merge_corrupt_graph_raises_runtimeerror(tmp_path):
         build_merge([], graph_path=p, dedup=False)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"nodes": "not-a-list", "edges": []},
+        {"nodes": [], "edges": [{"source": "a"}]},
+    ],
+)
+def test_build_merge_malformed_graph_shape_raises_runtimeerror(tmp_path, payload):
+    p = tmp_path / "graph.json"
+    import json
+
+    p.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=r"Cannot read .*incremental merge"):
+        build_merge([], graph_path=p, dedup=False)
+
+
 def test_affected_load_graph_corrupt_raises_runtimeerror(tmp_path):
     p = _corrupt(tmp_path)
     with pytest.raises(RuntimeError, match=r"Cannot read graph file|regenerate"):

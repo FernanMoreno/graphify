@@ -1,8 +1,8 @@
 """`graphify extract --code-only` indexes code without an LLM key (#1734).
 
-A mixed repo (code + docs) with no API key configured used to hard-fail on the
-doc/paper/image files. `--code-only` skips the semantic pass so the code graph
-still builds, and the no-key error now points users at the flag.
+A mixed repo (code + docs) with no API key configured now keeps the structural
+graph and persists a client-neutral semantic job. `--code-only` remains the
+explicit way to skip semantic preparation entirely.
 """
 from __future__ import annotations
 
@@ -49,11 +49,14 @@ def test_code_only_succeeds_without_key(tmp_path):
     assert any(str(l).startswith("hello") for l in labels), "code was indexed"
 
 
-def test_mixed_repo_without_key_errors_and_points_at_code_only(tmp_path):
+def test_mixed_repo_without_key_succeeds_and_defers_semantic_work(tmp_path):
     repo = _mixed_repo(tmp_path)
     r = _run(repo)  # no --code-only, no key
-    assert r.returncode != 0, "mixed repo with no key should still error without the flag"
-    assert "--code-only" in r.stderr, "the no-key error must point users at --code-only"
+    assert r.returncode == 0, r.stderr
+    out = r.stdout + r.stderr
+    assert "semantic extraction deferred" in out
+    assert (repo / "graphify-out" / "graph.json").exists()
+    assert list((repo / "graphify-out" / "semantic-jobs").glob("*/request.json"))
 
 
 def test_extract_usage_advertises_code_only(tmp_path):

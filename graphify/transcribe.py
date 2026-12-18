@@ -42,9 +42,16 @@ def _get_yt_dlp():
         ) from exc
 
 
+def _normalize_url(url: str) -> str:
+    """Return a fetchable URL for the shorthand accepted by :func:`is_url`."""
+    value = url.strip()
+    return f"https://{value}" if value.lower().startswith("www.") else value
+
+
 def is_url(path: str) -> bool:
     """Return True if the string looks like a URL rather than a file path."""
-    return any(path.startswith(p) for p in URL_PREFIXES)
+    value = path.strip().lower()
+    return any(value.startswith(p) for p in URL_PREFIXES)
 
 
 def download_audio(url: str, output_dir: Path) -> Path:
@@ -53,6 +60,7 @@ def download_audio(url: str, output_dir: Path) -> Path:
     Returns the path to the downloaded audio file (.m4a or .opus).
     Uses cached file if already downloaded.
     """
+    url = _normalize_url(url)
     from graphify.security import validate_url
     validate_url(url)  # blocks private IPs, bad schemes before yt-dlp runs
     yt_dlp = _get_yt_dlp()

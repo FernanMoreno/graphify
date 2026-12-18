@@ -1057,10 +1057,15 @@ def _is_no_api_key_fix_line(line: str) -> bool:
     stating that graphify needs no API key, and (like the subagent-host skills)
     framed the no-key path only around dispatching subagents. Terminal hosts that
     run the CLI directly and can't dispatch subagents looped for minutes insisting
-    on a missing key. A single blockquote added after the "two parts" line states
-    that no key is ever required and gives a non-subagent fallback.
+    on a missing key. The updated extraction paragraph and blockquote state that
+    no key is ever required and give a client-neutral fallback.
     """
-    return "graphify needs no API key" in line
+    return any(marker in line for marker in (
+        "graphify needs no API key",
+        "your AI model, costs tokens",
+        "optional, provider-neutral",
+        "If the current host can execute the semantic chunks",
+    ))
 
 
 def _is_shebang_allowlist_fix_line(line: str) -> bool:

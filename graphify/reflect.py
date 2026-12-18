@@ -176,8 +176,10 @@ def _load_node_community(graph_path: Path, analysis_path: Path,
         analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(analysis, dict):
+        return None
     communities = analysis.get("communities", {})
-    if not communities:
+    if not isinstance(communities, dict) or not communities:
         return None
     labels: dict[str, str] = {}
     if labels_path.exists():
@@ -185,10 +187,14 @@ def _load_node_community(graph_path: Path, analysis_path: Path,
             labels = json.loads(labels_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             labels = {}
+        if not isinstance(labels, dict):
+            labels = {}
     # id -> label from the graph, so a label-form citation resolves to a community too.
     id_to_label: dict[str, str] = {}
     try:
         gdata = json.loads(graph_path.read_text(encoding="utf-8"))
+        if not isinstance(gdata, dict):
+            raise ValueError("graph root is not an object")
         for n in gdata.get("nodes", []):
             if isinstance(n, dict) and n.get("id") is not None and n.get("label") is not None:
                 id_to_label[str(n["id"])] = str(n["label"])
@@ -199,7 +205,10 @@ def _load_node_community(graph_path: Path, analysis_path: Path,
     node_community: dict[str, str] = {}
     for cid in sorted(communities, key=str):
         label = labels.get(str(cid)) or labels.get(cid) or f"Community {cid}"
-        for nid in communities[cid]:
+        members = communities[cid]
+        if not isinstance(members, list):
+            continue
+        for nid in members:
             nid = str(nid)
             node_community.setdefault(nid, label)
             nlabel = id_to_label.get(nid)
@@ -222,6 +231,8 @@ def _load_known_nodes(graph_path: Path) -> set[str] | None:
     try:
         data = json.loads(Path(graph_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
         return None
     nodes = data.get("nodes")
     if not isinstance(nodes, list):
@@ -636,6 +647,8 @@ def _build_id_label_maps(graph_path: Path) -> tuple[dict[str, str], dict[str, li
     try:
         data = json.loads(Path(graph_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return id_set, label_to_ids, node_by_id
+    if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
         return id_set, label_to_ids, node_by_id
     for n in data.get("nodes", []):
         if not isinstance(n, dict) or n.get("id") is None:

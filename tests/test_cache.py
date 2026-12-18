@@ -51,6 +51,18 @@ def test_cache_miss_on_change(tmp_file, cache_root):
     assert load_cached(tmp_file, root=cache_root) is None
 
 
+def test_load_cached_treats_invalid_utf8_entry_as_corrupt(tmp_path):
+    from graphify import cache as cache_mod
+
+    source = tmp_path / "doc.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    entry_dir = cache_mod.cache_dir(tmp_path, "ast")
+    entry = entry_dir / f"{cache_mod.file_hash(source, tmp_path)}.json"
+    entry.write_bytes(b"\xff")
+
+    assert cache_mod.load_cached(source, root=tmp_path, kind="ast") is None
+
+
 def test_cached_files(tmp_path, cache_root):
     """cached_files returns the set of cached hashes."""
     f1 = tmp_path / "file1.py"

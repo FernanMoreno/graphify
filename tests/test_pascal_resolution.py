@@ -25,6 +25,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from graphify.extract import extract, extract_pascal
+from tests.helpers import labels_by_id_from_nodes as _labels
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pascal_cross_file"
 BASE = FIXTURES / "BaseGadget.pas"
@@ -37,10 +38,6 @@ def _find_raw_call(result: dict, callee: str) -> dict | None:
         if rc.get("callee") == callee:
             return rc
     return None
-
-
-def _labels(nodes: list[dict]) -> dict[str, str]:
-    return {n["id"]: str(n.get("label", "")) for n in nodes}
 
 
 def _call_edge(graph: dict, src_label: str, tgt_label: str):

@@ -10,10 +10,7 @@ the files route to the same grammar as `.ts`.
 from __future__ import annotations
 
 from pathlib import Path
-
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
+from tests.helpers import labels_list as _labels
 
 
 def test_mts_cts_registered_as_code():

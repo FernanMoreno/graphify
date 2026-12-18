@@ -145,6 +145,8 @@ if not changed:
 
 print(f'[graphify hook] {len(changed)} file(s) changed - rebuilding graph...')
 
+_timeout = 0
+_watchdog = None
 try:
     from graphify.watch import _rebuild_code, _apply_resource_limits
     _apply_resource_limits()
@@ -186,12 +188,20 @@ except TimeoutError as exc:
 except Exception as exc:
     print(f'[graphify hook] Rebuild failed: {exc}')
     sys.exit(1)
+finally:
+    if _timeout > 0:
+        if hasattr(signal, 'SIGALRM'):
+            signal.alarm(0)
+        elif _watchdog is not None:
+            _watchdog.cancel()
 """
 
 _REBUILD_BODY_CHECKOUT = """\
 from graphify.watch import _rebuild_code, _apply_resource_limits
 from pathlib import Path
 import os, signal, sys, threading
+_timeout = 0
+_watchdog = None
 try:
     _apply_resource_limits()
     _timeout = int(os.environ.get('GRAPHIFY_REBUILD_TIMEOUT', '600'))
@@ -235,6 +245,12 @@ except TimeoutError as exc:
 except Exception as exc:
     print(f'[graphify] Rebuild failed: {exc}')
     sys.exit(1)
+finally:
+    if _timeout > 0:
+        if hasattr(signal, 'SIGALRM'):
+            signal.alarm(0)
+        elif _watchdog is not None:
+            _watchdog.cancel()
 """
 
 # Cross-platform detached-launch shim (#1161). The hooks used to background the

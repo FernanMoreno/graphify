@@ -13,10 +13,7 @@ import unittest
 from pathlib import Path
 
 from graphify.extract import extract_swift
-
-
-def _labels(result):
-    return [n["label"] for n in result["nodes"]]
+from tests.helpers import labels_list as _labels
 
 
 def _rel(result, relation):

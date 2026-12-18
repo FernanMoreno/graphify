@@ -4,14 +4,12 @@ import shutil
 from pathlib import Path
 import pytest
 from graphify.extract import extract_js, extract_go, extract_rust, extract, extract_sql
+from tests.helpers import labels_list as _labels
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
-
-def _labels(result):
-    return [n["label"] for n in result["nodes"]]
 
 def _call_pairs(result):
     node_by_id = {n["id"]: n["label"] for n in result["nodes"]}

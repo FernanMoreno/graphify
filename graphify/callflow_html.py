@@ -100,7 +100,7 @@ def read_json(path: str | Path, default=None):
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeError, OSError) as exc:
         raise SystemExit(f"ERROR: invalid JSON in {path}: {exc}") from exc
 
 
@@ -219,6 +219,28 @@ def normalize_edge(raw: dict, index: int) -> dict | None:
     return edge
 
 
+def _edge_direction(source, target, attrs: dict) -> tuple:
+    """Use legacy direction markers only when they describe this edge.
+
+    ``_src``/``_tgt`` are persisted compatibility hints, not authoritative
+    endpoints. A stale or malformed marker must not turn a valid edge into a
+    connection to a phantom node during export.
+    """
+    hinted_source = attrs.get("_src")
+    hinted_target = attrs.get("_tgt")
+    try:
+        valid = (
+            hinted_source == source and hinted_target == target
+        ) or (
+            hinted_source == target and hinted_target == source
+        )
+    except (TypeError, ValueError):
+        valid = False
+    if valid:
+        return hinted_source, hinted_target
+    return source, target
+
+
 def _node_link_payload(data: dict) -> tuple[list, list] | None:
     """Read current graphify graph.json via NetworkX's node-link parser."""
     if not isinstance(data.get("nodes"), list):
@@ -255,8 +277,7 @@ def _node_link_payload(data: dict) -> tuple[list, list] | None:
     edges = []
     for index, (source, target, attrs) in enumerate(graph.edges(data=True), 1):
         edge = dict(attrs)
-        edge["source"] = edge.get("_src", edge.get("source", source))
-        edge["target"] = edge.get("_tgt", edge.get("target", target))
+        edge["source"], edge["target"] = _edge_direction(source, target, edge)
         edge.setdefault("id", f"edge_{index}")
         edges.append(edge)
     return nodes, edges

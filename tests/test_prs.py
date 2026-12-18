@@ -405,6 +405,29 @@ class TestBuildCommunityLabels:
         assert build_community_labels({}) == {}
         assert build_community_labels({"nodes": []}) == {}
 
+    def test_malformed_nodes_are_ignored(self):
+        assert build_community_labels({"nodes": [None, {"community": "bad"}, "x"]}) == {}
+        assert build_community_labels({"nodes": [{"community": 0, "label": "A"}]}, top_n=-1) == {}
+
+
+def test_load_graph_json_rejects_valid_json_non_object(tmp_path):
+    from graphify.prs import _load_graph_json
+
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text("[]", encoding="utf-8")
+
+    assert _load_graph_json(graph_path) is None
+
+
+def test_compute_pr_impact_ignores_malformed_node_metadata():
+    from graphify.prs import compute_pr_impact
+
+    graph = nx.Graph()
+    graph.add_node("bad", source_file=["not", "a", "path"], community="bad")
+    graph.add_node("good", source_file="src/good.py", community=2)
+
+    assert compute_pr_impact(["src/good.py"], graph) == ([2], 1)
+
 
 # ── Windows cp1252 subprocess-decode hardening (decode-side sibling of #1505) ──
 

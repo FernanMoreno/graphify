@@ -264,8 +264,38 @@ def existing_graph_node_count(path: "str | Path"):
 
 
 def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None) -> bool:
-    # Safety check: refuse to silently shrink an existing graph (#479)
+    """Write ``G`` to ``output_path`` as graph.json (see :func:`_to_json_locked`).
+
+    The whole read-check-write body is serialized with a process-exclusive
+    lock scoped to ``output_path`` so a concurrent writer of the SAME
+    graph.json — another `extract`/`update`/`watch` rebuild, or a
+    ``SemanticJobStore.apply()`` — cannot interleave with this one and
+    silently clobber its write. Without this, two callers can both pass the
+    #479 shrink-guard read before either writes, and the second write
+    discards the first (the same TOCTOU shape as BUGS.md B-002, just between
+    different writers instead of two semantic applies).
+    """
     existing_path = Path(output_path)
+    from graphify.paths import file_lock
+
+    with file_lock(existing_path):
+        return _to_json_locked(
+            G, communities, output_path, existing_path,
+            force=force, built_at_commit=built_at_commit, community_labels=community_labels,
+        )
+
+
+def _to_json_locked(
+    G: nx.Graph,
+    communities: dict[int, list[str]],
+    output_path: str,
+    existing_path: Path,
+    *,
+    force: bool,
+    built_at_commit: str | None,
+    community_labels: dict[int, str] | None,
+) -> bool:
+    # Safety check: refuse to silently shrink an existing graph (#479)
     if not force and existing_path.exists():
         from graphify.security import check_graph_file_size_cap
         try:

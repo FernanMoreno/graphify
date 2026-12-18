@@ -1662,8 +1662,36 @@ def _resolves_under_root(path: Path, root: Path) -> bool:
     return True
 
 
+def _record_walk_error(err: OSError, walk_errors: list[str]) -> None:
+    """os.walk swallows os.scandir errors by default (no onerror -> the failing
+    directory subtree is silently skipped). That turns a transient
+    PermissionError, or a directory created/deleted mid-walk (e.g. concurrent
+    writes racing the scan), into a partial file list and, downstream, a
+    silently partial graph.json. Record and surface every skipped directory
+    so an incomplete enumeration is visible rather than silent.
+    """
+    import sys as _sys
+    target = getattr(err, "filename", None) or "<unknown>"
+    walk_errors.append(f"{target}: {err}")
+    print(
+        f"[graphify] WARNING: could not scan {target} ({err}); "
+        f"its files are missing from this run's enumeration.",
+        file=_sys.stderr,
+    )
+
+
 def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None, cache_root: Path | None = None, gitignore: bool = True) -> dict:
     root = root.resolve()
+    if root.is_file():
+        # os.walk(root) below enumerates nothing when root isn't a directory
+        # (it just fails to scan it), which used to silently produce a 0-file
+        # detection instead of a clear error (BUGS.md B-001). Every caller —
+        # the CLI, the skill script, the semantic hand-off — passes a corpus
+        # root, never a single file, so fail loudly instead of no-op'ing.
+        raise ValueError(
+            f"detect() root must be a directory, got a file: {root}. "
+            "Point it at the containing directory instead."
+        )
     configured_out_dir = root / GRAPHIFY_OUT
     configured_out_names = {configured_out_dir.name}
     try:
@@ -1695,14 +1723,11 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         FileType.VIDEO: [],
     }
     total_words = 0
-
-    def _wc(path: Path) -> int:
-        # Cache word counts against each file's stat signature so unchanged
-        # PDFs/docx aren't re-parsed on every run just to size the corpus (#1656).
-        # cache_root (when given, e.g. from `extract --out`) keeps this cache out
-        # of the scanned corpus (#1747).
-        from graphify import cache as _cache
-        return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+    # Cache word counts against each file's stat signature so unchanged
+    # PDFs/docx aren't re-parsed on every run just to size the corpus (#1656).
+    # cache_root (when given, e.g. from `extract --out`) keeps this cache out
+    # of the scanned corpus (#1747).
+    from graphify import cache as _cache
 
     skipped_sensitive: list[str] = []
     unclassified: list[str] = []
@@ -1732,18 +1757,6 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 ignore_patterns.append((root, line))
                 explicit_ignore_patterns.append((root, line))
 
-    def _ignored_for_scan(path: Path) -> bool:
-        return _is_scan_ignored(
-            path,
-            root,
-            ignore_patterns,
-            explicit_ignore_patterns,
-            tracked_files,
-            tracked_dirs,
-            cache=ignore_cache,
-            explicit_cache=explicit_ignore_cache,
-        )
-
     # Always include graphify-out/memory/ - query results filed back into the graph
     memory_dir = root / GRAPHIFY_OUT / "memory"
     scan_paths = [root]
@@ -1761,20 +1774,11 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     # so an incomplete enumeration is visible rather than silent.
     walk_errors: list[str] = []
 
-    def _on_walk_error(err: OSError) -> None:
-        import sys as _sys
-        target = getattr(err, "filename", None) or "<unknown>"
-        walk_errors.append(f"{target}: {err}")
-        print(
-            f"[graphify] WARNING: could not scan {target} ({err}); "
-            f"its files are missing from this run's enumeration.",
-            file=_sys.stderr,
-        )
-
     for scan_root in scan_paths:
         in_memory_tree = memory_dir.exists() and str(scan_root).startswith(str(memory_dir))
         for dirpath, dirnames, filenames in os.walk(
-            scan_root, followlinks=follow_symlinks, onerror=_on_walk_error
+            scan_root, followlinks=follow_symlinks,
+            onerror=lambda err: _record_walk_error(err, walk_errors),
         ):
             dp = Path(dirpath)
             if follow_symlinks and os.path.islink(dirpath):
@@ -1828,7 +1832,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     # Directory-level pruning: ONE ignore evaluation excludes the
                     # whole subtree — os.walk never descends, so a 29k-file
                     # ignored dir costs one check, not one per contained file.
-                    if _ignored_for_scan(child):
+                    if _is_scan_ignored(child, root, ignore_patterns, explicit_ignore_patterns, tracked_files, tracked_dirs, cache=ignore_cache, explicit_cache=explicit_ignore_cache):
                         ignored.append(str(child) + os.sep)
                         continue
                     kept_dirs.append(d)
@@ -1862,7 +1866,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             # Skip files inside our own converted/ dir (avoid re-processing sidecars)
             if str(p).startswith(str(converted_dir)):
                 continue
-        if not in_memory and _ignored_for_scan(p):
+        if not in_memory and _is_scan_ignored(p, root, ignore_patterns, explicit_ignore_patterns, tracked_files, tracked_dirs, cache=ignore_cache, explicit_cache=explicit_ignore_cache):
             ignored.append(str(p))
             continue
         if not _resolves_under_root(p, root):
@@ -1906,10 +1910,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     skipped_sensitive.append(str(p) + f" [Google Workspace export failed: {exc}]")
                     continue
                 if md_path:
-                    if _ignored_for_scan(md_path):
+                    if _is_scan_ignored(md_path, root, ignore_patterns, explicit_ignore_patterns, tracked_files, tracked_dirs, cache=ignore_cache, explicit_cache=explicit_ignore_cache):
                         continue
                     files[ftype].append(str(md_path))
-                    total_words += _wc(md_path)
+                    total_words += _cache.cached_word_count(md_path, root, count_words, cache_root=cache_root)
                 else:
                     skipped_sensitive.append(str(p) + " [Google Workspace export produced no readable text]")
                 continue
@@ -1917,17 +1921,17 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             if p.suffix.lower() in OFFICE_EXTENSIONS:
                 md_path = convert_office_file(p, converted_dir, root=root)
                 if md_path:
-                    if _ignored_for_scan(md_path):
+                    if _is_scan_ignored(md_path, root, ignore_patterns, explicit_ignore_patterns, tracked_files, tracked_dirs, cache=ignore_cache, explicit_cache=explicit_ignore_cache):
                         continue
                     files[ftype].append(str(md_path))
-                    total_words += _wc(md_path)
+                    total_words += _cache.cached_word_count(md_path, root, count_words, cache_root=cache_root)
                 else:
                     # Conversion failed (library not installed) - skip with note
                     skipped_sensitive.append(str(p) + " [office conversion failed - pip install graphifyy[office]]")
                 continue
             files[ftype].append(str(p))
             if ftype != FileType.VIDEO:
-                total_words += _wc(p)
+                total_words += _cache.cached_word_count(p, root, count_words, cache_root=cache_root)
 
     for ftype in files:
         files[ftype].sort()

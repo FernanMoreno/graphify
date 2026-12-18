@@ -83,6 +83,17 @@ def test_export_html_error_without_graph(tmp_path):
     assert r.returncode != 0
 
 
+def test_export_rejects_malformed_graph_without_traceback(tmp_path):
+    graph_path = tmp_path / "bad.json"
+    graph_path.write_text(json.dumps({"nodes": []}), encoding="utf-8")
+
+    r = _run(["export", "html", "--graph", str(graph_path)], tmp_path)
+
+    assert r.returncode != 0
+    assert "could not load graph" in r.stderr.lower()
+    assert "traceback" not in r.stderr.lower()
+
+
 # ── graphify export obsidian ─────────────────────────────────────────────────
 
 def test_export_obsidian_creates_vault(tmp_path):

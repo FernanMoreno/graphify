@@ -5,16 +5,13 @@ from pathlib import Path
 
 from graphify.build import build_from_json
 from graphify.extract import extract_terraform
+from tests.helpers import labels_list as _labels
 
 
 def _write(tmp_path: Path, name: str, body: str) -> Path:
     p = tmp_path / name
     p.write_text(body, encoding="utf-8")
     return p
-
-
-def _labels(r) -> list[str]:
-    return [n["label"] for n in r["nodes"]]
 
 
 def _rel_pairs(r, relation: str) -> set[tuple[str, str]]:

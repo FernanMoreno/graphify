@@ -1,9 +1,8 @@
 """graphify command dispatch — every non-install subcommand.
 
-Extracted verbatim from __main__.main(); __main__ now calls dispatch_command(cmd)
-after the install/platform dispatch. Kept out of __main__ to shrink the CLI entry
-module. The path-redirect (`graphify <path>` -> extract) re-enters via a lazy
-import of main to avoid a cli<->__main__ import cycle.
+Extracted from ``__main__``; the entry module normalizes aliases before calling
+``dispatch_command``. Keeping dispatch here avoids a CLI re-entry cycle and
+keeps the application services usable without the command-line entrypoint.
 """
 from __future__ import annotations
 import json
@@ -83,6 +82,59 @@ _GEMINI_NUDGE_TEXT = (
 
 def _default_graph_path() -> str:
     return str(Path(_GRAPHIFY_OUT) / "graph.json")
+
+
+def _read_node_link_data(path: Path) -> dict:
+    """Read and validate the JSON node-link envelope used by graph commands.
+
+    Several CLI subcommands need the raw payload so they can preserve edge
+    direction markers before constructing a NetworkX graph. Keeping this
+    validation at that boundary prevents malformed files from leaking into
+    ``node_link_graph`` as tracebacks (or, worse, as a partially interpreted
+    graph). The raw extractor historically wrote ``edges`` while NetworkX's
+    current writer uses ``links``, so accept both spellings consistently.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"graph file could not be read: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("graph file root must be a JSON object")
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("graph file 'nodes' must be a JSON list")
+    if any(not isinstance(node, dict) for node in nodes):
+        raise ValueError("graph file 'nodes' entries must be JSON objects")
+    links = data.get("links")
+    if not isinstance(links, list):
+        edges = data.get("edges")
+        if isinstance(edges, list):
+            data = dict(data, links=edges)
+            links = edges
+        else:
+            raise ValueError("graph file must contain a 'links' or 'edges' list")
+    if any(not isinstance(link, dict) for link in links):
+        raise ValueError("graph file edge entries must be JSON objects")
+    if any("source" not in link or "target" not in link for link in links):
+        raise ValueError("graph file edge entries must contain 'source' and 'target'")
+    return data
+
+
+def _node_link_graph(data: dict, *, edges: str = "links"):
+    """Build a NetworkX graph while preserving compatibility with old versions."""
+    from networkx.readwrite import json_graph
+
+    try:
+        return json_graph.node_link_graph(data, edges=edges)
+    except TypeError as first_exc:
+        # NetworkX versions before the ``edges=`` keyword use ``edges`` as their
+        # fixed default. If the TypeError came from malformed node-link values
+        # rather than an old signature, the compatibility attempt must still be
+        # converted into a normal CLI error instead of a traceback.
+        try:
+            return json_graph.node_link_graph(data)
+        except Exception as second_exc:
+            raise ValueError("graph file contains invalid node-link data") from second_exc
 
 
 def _stamped_manifest_files(
@@ -529,44 +581,53 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
     newly-excluded file's nodes survive forever (#1909).
     ``stale_sources`` comes from :func:`_stale_graph_sources`, i.e. the
     graph's own ``source_file`` spellings, so exact string matching is enough.
+
+    The whole read-check-write body is serialized with a process-exclusive
+    lock scoped to ``graph_path``, same as ``export.to_json`` and
+    ``SemanticJobStore.apply()`` — otherwise this read-modify-write has the
+    same TOCTOU shape as BUGS.md B-002 against any concurrent writer of the
+    same graph.json.
     """
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
-    if not isinstance(data, dict):
-        return 0
-    stale = set(stale_sources)
-    links_key = "links" if "links" in data else "edges"
-    nodes = [n for n in data.get("nodes", []) if isinstance(n, dict)]
-    kept_nodes = [n for n in nodes if n.get("source_file") not in stale]
-    removed_ids = {
-        n.get("id") for n in nodes if n.get("source_file") in stale
-    }
-    n_removed = len(nodes) - len(kept_nodes)
-    kept_edges = [
-        e for e in data.get(links_key, [])
-        if isinstance(e, dict)
-        and e.get("source_file") not in stale
-        and e.get("source") not in removed_ids
-        and e.get("target") not in removed_ids
-    ]
-    kept_hyper = [
-        h for h in data.get("hyperedges", [])
-        if isinstance(h, dict) and h.get("source_file") not in stale
-    ]
-    if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
-        len(kept_hyper) == len(data.get("hyperedges", []))
-    ):
-        return 0
-    data["nodes"] = kept_nodes
-    data[links_key] = kept_edges
-    if "hyperedges" in data:
-        data["hyperedges"] = kept_hyper
-    from graphify.export import backup_if_protected as _backup
-    _backup(graph_path.parent)
-    from graphify.paths import write_json_atomic
-    write_json_atomic(graph_path, data, indent=2)
+    from graphify.paths import file_lock
+
+    with file_lock(graph_path):
+        try:
+            data = json.loads(graph_path.read_text(encoding="utf-8"))
+        except Exception:
+            return 0
+        if not isinstance(data, dict):
+            return 0
+        stale = set(stale_sources)
+        links_key = "links" if "links" in data else "edges"
+        nodes = [n for n in data.get("nodes", []) if isinstance(n, dict)]
+        kept_nodes = [n for n in nodes if n.get("source_file") not in stale]
+        removed_ids = {
+            n.get("id") for n in nodes if n.get("source_file") in stale
+        }
+        n_removed = len(nodes) - len(kept_nodes)
+        kept_edges = [
+            e for e in data.get(links_key, [])
+            if isinstance(e, dict)
+            and e.get("source_file") not in stale
+            and e.get("source") not in removed_ids
+            and e.get("target") not in removed_ids
+        ]
+        kept_hyper = [
+            h for h in data.get("hyperedges", [])
+            if isinstance(h, dict) and h.get("source_file") not in stale
+        ]
+        if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
+            len(kept_hyper) == len(data.get("hyperedges", []))
+        ):
+            return 0
+        data["nodes"] = kept_nodes
+        data[links_key] = kept_edges
+        if "hyperedges" in data:
+            data["hyperedges"] = kept_hyper
+        from graphify.export import backup_if_protected as _backup
+        _backup(graph_path.parent)
+        from graphify.paths import write_json_atomic
+        write_json_atomic(graph_path, data, indent=2)
     return n_removed
 
 
@@ -922,13 +983,45 @@ def _clone_repo(
     return dest
 
 
-def _reenter_main() -> None:
-    from graphify.__main__ import main
-    main()
-
-
 def dispatch_command(cmd: str) -> None:
-    if cmd == "provider":
+    if cmd == "semantic":
+        from graphify.semantic_cli import run_semantic_cli
+
+        try:
+            run_semantic_cli(sys.argv[2:])
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    elif cmd == "embeddings":
+        from graphify.embedding_cli import run_embedding_cli
+
+        try:
+            run_embedding_cli(sys.argv[2:])
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    elif cmd == "mcp-config":
+        import argparse as _argparse
+
+        parser = _argparse.ArgumentParser(prog="graphify mcp-config")
+        parser.add_argument("--graph", type=Path)
+        parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+        parser.add_argument("--command")
+        parser.add_argument("--host", default="127.0.0.1")
+        parser.add_argument("--port", type=int, default=8080)
+        parser.add_argument("--path", default="/mcp")
+        args = parser.parse_args(sys.argv[2:])
+        from graphify.mcp_config import build_mcp_config
+
+        print(json.dumps(build_mcp_config(
+            args.graph,
+            transport=args.transport,
+            command=args.command,
+            host=args.host,
+            port=args.port,
+            path=args.path,
+        ), ensure_ascii=False, indent=2, sort_keys=True))
+    elif cmd == "provider":
         from graphify.llm import _custom_providers_path, BACKENDS
         import json as _json
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -1071,7 +1164,6 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
         from graphify.serve import _query_graph_text
         from graphify.security import sanitize_label
-        from networkx.readwrite import json_graph
         from graphify import querylog
 
         question = sys.argv[2]
@@ -1079,6 +1171,10 @@ def dispatch_command(cmd: str) -> None:
         budget = 2000
         graph_path = _default_graph_path()
         context_filters: list[str] = []
+        retrieval_strategy = "auto"
+        embedding_root = None
+        query_vector = None
+        structured_output = False
         args = sys.argv[3:]
         i = 0
         while i < len(args):
@@ -1102,9 +1198,41 @@ def dispatch_command(cmd: str) -> None:
             elif args[i].startswith("--context="):
                 context_filters.append(args[i].split("=", 1)[1])
                 i += 1
+            elif args[i] == "--strategy" and i + 1 < len(args):
+                retrieval_strategy = args[i + 1]
+                i += 2
+            elif args[i].startswith("--strategy="):
+                retrieval_strategy = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--embedding-root" and i + 1 < len(args):
+                embedding_root = args[i + 1]
+                i += 2
+            elif args[i].startswith("--embedding-root="):
+                embedding_root = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--query-vector" and i + 1 < len(args):
+                try:
+                    query_vector = json.loads(Path(args[i + 1]).read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, RecursionError, json.JSONDecodeError) as exc:
+                    print(f"error: invalid --query-vector JSON: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--query-vector="):
+                try:
+                    query_vector = json.loads(Path(args[i].split("=", 1)[1]).read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, RecursionError, json.JSONDecodeError) as exc:
+                    print(f"error: invalid --query-vector JSON: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            elif args[i] == "--json":
+                structured_output = True
+                i += 1
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
                 i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -1116,12 +1244,9 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
         try:
-            import json as _json
             import networkx as _nx
 
-            _raw = _json.loads(gp.read_text(encoding="utf-8"))
-            if "links" not in _raw and "edges" in _raw:
-                _raw = dict(_raw, links=_raw["edges"])
+            _raw = _read_node_link_data(gp)
             # `query` deliberately keeps the graph undirected (unlike `path` /
             # `explain`, which force directed=True): BFS/DFS here must explore
             # both callers and callees of the seed node to build useful
@@ -1144,10 +1269,7 @@ def dispatch_command(cmd: str) -> None:
                     for link in _raw.get("links", [])
                 ],
             )
-            try:
-                G = json_graph.node_link_graph(_raw, edges="links")
-            except TypeError:
-                G = json_graph.node_link_graph(_raw)
+            G = _node_link_graph(_raw)
             try:
                 from graphify.build import graph_has_legacy_ids as _legacy
                 if _legacy(_raw.get("nodes", [])):
@@ -1159,6 +1281,45 @@ def dispatch_command(cmd: str) -> None:
                     )
             except Exception:
                 pass
+            # Preserve the historical text path when no optional sidecar is
+            # present, but let plain `query --strategy auto` discover a local
+            # sidecar and report a deterministic fallback when the caller has
+            # not supplied a query vector. This keeps the default output stable
+            # for ordinary graphs while making an explicitly built index
+            # observable without requiring a provider or network call.
+            default_embedding_root = gp.parent / "retrieval"
+            local_embedding_index = (
+                (default_embedding_root / "embeddings.current").is_file()
+                or (default_embedding_root / "embeddings.manifest.json").is_file()
+            )
+            if structured_output or retrieval_strategy != "auto" or query_vector is not None or embedding_root is not None or local_embedding_index:
+                try:
+                    from graphify.query_service import GraphQueryService
+
+                    structured = GraphQueryService.from_path(gp).query(
+                        question,
+                        depth=2,
+                        limit=max(1, min(1000, budget)),
+                        strategy=retrieval_strategy,
+                        embedding_root=embedding_root,
+                        query_vector=query_vector,
+                    )
+                except Exception as exc:
+                    print(f"error: retrieval query failed: {exc}", file=sys.stderr)
+                    sys.exit(1)
+                if structured_output:
+                    print(json.dumps(structured.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+                else:
+                    lines = [f"Retrieval strategy: {structured.strategy}"]
+                    if structured.fallback_reason:
+                        lines.append(f"Fallback: {structured.fallback_reason}")
+                    lines.extend(
+                        f"  {node.label} [{node.node_id}] score={node.score:.6f} "
+                        f"source={node.source_file} provenance={','.join(node.provenance)}"
+                        for node in structured.nodes
+                    )
+                    print("\n".join(lines))
+                return
         except Exception as exc:
             print(f"error: could not load graph: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -1406,7 +1567,6 @@ def dispatch_command(cmd: str) -> None:
             )
             sys.exit(1)
         from graphify.serve import _pick_scored_endpoint, _score_nodes
-        from networkx.readwrite import json_graph
         import networkx as _nx
 
         source_label = sys.argv[2]
@@ -1442,20 +1602,19 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph file not found: {gp}", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
-        _raw = json.loads(gp.read_text(encoding="utf-8"))
-        if "links" not in _raw and "edges" in _raw:
-            _raw = dict(_raw, links=_raw["edges"])
-        # Force directed so the renderer can recover stored caller→callee
-        # direction, and multigraph so exact-pair parallel links (e.g. a
-        # `references` and a `calls` edge between the same two nodes) survive load
-        # instead of being silently collapsed last-writer-wins — otherwise the
-        # printed relation could be one the traversed pair doesn't actually
-        # carry (#2074). Local to this read; serve's shared graph is untouched.
-        _raw = {**_raw, "directed": True, "multigraph": True}
         try:
-            G = json_graph.node_link_graph(_raw, edges="links")
-        except TypeError:
-            G = json_graph.node_link_graph(_raw)
+            _raw = _read_node_link_data(gp)
+            # Force directed so the renderer can recover stored caller→callee
+            # direction, and multigraph so exact-pair parallel links (e.g. a
+            # `references` and a `calls` edge between the same two nodes) survive load
+            # instead of being silently collapsed last-writer-wins — otherwise the
+            # printed relation could be one the traversed pair doesn't actually
+            # carry (#2074). Local to this read; serve's shared graph is untouched.
+            _raw = {**_raw, "directed": True, "multigraph": True}
+            G = _node_link_graph(_raw)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
         src_scored = _score_nodes(G, [t.lower() for t in source_label.split()])
         tgt_scored = _score_nodes(G, [t.lower() for t in target_label.split()])
         if not src_scored:
@@ -1569,7 +1728,6 @@ def dispatch_command(cmd: str) -> None:
             print('Usage: graphify explain "<node>" [--graph path]', file=sys.stderr)
             sys.exit(1)
         from graphify.serve import _find_node, find_node_ambiguity
-        from networkx.readwrite import json_graph
 
         label = sys.argv[2]
         graph_path = _default_graph_path()
@@ -1582,15 +1740,14 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph file not found: {gp}", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
-        _raw = json.loads(gp.read_text(encoding="utf-8"))
-        if "links" not in _raw and "edges" in _raw:
-            _raw = dict(_raw, links=_raw["edges"])
-        # Force directed so the renderer can recover stored caller→callee direction.
-        _raw = {**_raw, "directed": True}
         try:
-            G = json_graph.node_link_graph(_raw, edges="links")
-        except TypeError:
-            G = json_graph.node_link_graph(_raw)
+            _raw = _read_node_link_data(gp)
+            # Force directed so the renderer can recover stored caller→callee direction.
+            _raw = {**_raw, "directed": True}
+            G = _node_link_graph(_raw)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
         matches = _find_node(G, label)
         if not matches:
             print(f"No node matching '{label}' found.")
@@ -1951,7 +2108,6 @@ def dispatch_command(cmd: str) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        from networkx.readwrite import json_graph as _jg
         from graphify.build import build_from_json
         from graphify.cluster import cluster, score_all, remap_communities_to_previous
         from graphify.analyze import (
@@ -1980,7 +2136,11 @@ def dispatch_command(cmd: str) -> None:
                 "continuing with best-effort visualization",
                 file=sys.stderr,
             )
-        _raw = json.loads(graph_json.read_text(encoding="utf-8"))
+        try:
+            _raw = _read_node_link_data(graph_json)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
         _directed = bool(_raw.get("directed", False))
         G = build_from_json(_raw, directed=_directed)
         print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
@@ -2515,31 +2675,28 @@ def dispatch_command(cmd: str) -> None:
                 print(f"error: not found: {gp}", file=sys.stderr)
                 sys.exit(1)
             _enforce_graph_size_cap_or_exit(gp)
-            data = json.loads(gp.read_text(encoding="utf-8"))
-            # Normalize edges/links key before loading — graphify writes "links"
-            # via node_link_data but older runs may have used "edges" (#738).
-            if "links" not in data and "edges" in data:
-                data = dict(data, links=data["edges"])
-            # Preserve stored edge direction across undirected node_link_graph (#2261).
-            # Mirrors cli.py's query pattern and export.py's _src/_tgt restoration.
-            # Keep in-file markers when present (#2309): unconditionally
-            # overwriting them with source/target would clobber the true
-            # direction of a link persisted in flipped endpoint order.
-            data = dict(
-                data,
-                links=[
-                    {
-                        **link,
-                        "_src": link.get("_src", link.get("source")),
-                        "_tgt": link.get("_tgt", link.get("target")),
-                    }
-                    for link in data.get("links", [])
-                ],
-            )
             try:
-                G = _jg.node_link_graph(data, edges="links")
-            except TypeError:
-                G = _jg.node_link_graph(data)
+                data = _read_node_link_data(gp)
+                # Preserve stored edge direction across undirected node_link_graph (#2261).
+                # Mirrors cli.py's query pattern and export.py's _src/_tgt restoration.
+                # Keep in-file markers when present (#2309): unconditionally
+                # overwriting them with source/target would clobber the true
+                # direction of a link persisted in flipped endpoint order.
+                data = dict(
+                    data,
+                    links=[
+                        {
+                            **link,
+                            "_src": link.get("_src", link.get("source")),
+                            "_tgt": link.get("_tgt", link.get("target")),
+                        }
+                        for link in data.get("links", [])
+                    ],
+                )
+                G = _node_link_graph(data)
+            except Exception as exc:
+                print(f"error: could not load graph {gp}: {exc}", file=sys.stderr)
+                sys.exit(1)
             # node_link_graph restores only the nested `graph.hyperedges` slot;
             # a graph.json whose hyperedges live only at the top level (the
             # other half of to_json's dual-slot shape, #2485) would silently
@@ -2805,7 +2962,6 @@ def dispatch_command(cmd: str) -> None:
             print(f"callflow HTML written - open in any browser: {out}")
             sys.exit(0)
 
-        from networkx.readwrite import json_graph as _jg
         from graphify.build import build_from_json as _bfj
         from graphify.security import check_graph_file_size_cap as _check_cap
 
@@ -2831,13 +2987,12 @@ def dispatch_command(cmd: str) -> None:
             else:
                 print(f"error: {_cap_err}", file=sys.stderr)
                 sys.exit(1)
-        _raw = json.loads(graph_path.read_text(encoding="utf-8"))
-        if "links" not in _raw and "edges" in _raw:
-            _raw = dict(_raw, links=_raw["edges"])
         try:
-            G = _jg.node_link_graph(_raw, edges="links")
-        except TypeError:
-            G = _jg.node_link_graph(_raw)
+            _raw = _read_node_link_data(graph_path)
+            G = _node_link_graph(_raw)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
 
         # Load optional analysis/labels
         communities: dict[int, list[str]] = {}
@@ -2965,6 +3120,78 @@ def dispatch_command(cmd: str) -> None:
                       f"falkordb://localhost:6379")
 
     elif cmd == "benchmark":
+        if len(sys.argv) > 2 and sys.argv[2] == "retrieval":
+            import argparse as _argparse
+
+            parser = _argparse.ArgumentParser(prog="graphify benchmark retrieval")
+            parser.add_argument("--graph", type=Path, required=True)
+            parser.add_argument("--dataset", type=Path, required=True)
+            parser.add_argument("--strategies", default="graph,lexical,graph+lexical,embedding,hybrid")
+            parser.add_argument("--k", default="5,10")
+            parser.add_argument("--embedding-root", type=Path)
+            parser.add_argument("--json", dest="json_path", type=Path)
+            parser.add_argument("--md", dest="markdown_path", type=Path)
+            args = parser.parse_args(sys.argv[3:])
+            from graphify.retrieval_eval import evaluate_retrieval
+
+            result = evaluate_retrieval(
+                args.graph,
+                args.dataset,
+                strategies=[item.strip() for item in args.strategies.split(",") if item.strip()],
+                k_values=[int(item.strip()) for item in args.k.split(",") if item.strip()],
+                embedding_root=args.embedding_root,
+            )
+            encoded = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+            if args.json_path:
+                from graphify.paths import write_text_atomic
+
+                write_text_atomic(args.json_path, encoded + "\n")
+            else:
+                print(encoded)
+            if args.markdown_path:
+                from graphify.paths import write_text_atomic
+
+                lines = [
+                    "# Graphify Retrieval Evaluation",
+                    "",
+                    f"Complete: {result['complete']}",
+                    f"Dataset: {result['dataset_fingerprint']}",
+                    "",
+                ]
+                for name, summary in result["strategies"].items():
+                    lines.append(f"## {name} ({summary['status']})")
+                    lines.append(f"- fallback_count: {summary['fallback_count']}")
+                    coverage = summary.get("coverage", {})
+                    lines.append(
+                        f"- coverage: source={coverage.get('source', 0.0):.4f}, "
+                        f"community={coverage.get('community', 0.0):.4f}"
+                    )
+                    index = summary.get("index")
+                    if index:
+                        lines.append(
+                            f"- index: {index.get('status')} model={index.get('model_id')} "
+                            f"dimensions={index.get('dimensions')} count={index.get('count')} "
+                            f"disk_bytes={index.get('disk_bytes')} memory_bytes={index.get('memory_bytes')}"
+                        )
+                    if summary.get("incomplete_reasons"):
+                        lines.append(
+                            "- incomplete_reasons: "
+                            + "; ".join(summary["incomplete_reasons"])
+                        )
+                    for category, category_summary in summary.get("categories", {}).items():
+                        lines.append(
+                            f"- category {category}: {category_summary['status']} "
+                            f"({category_summary['complete_cases']}/{category_summary['cases']} cases)"
+                        )
+                    for key in sorted(key for key in summary if key.startswith("k@")):
+                        metrics = summary[key]
+                        lines.append(
+                            f"- {key}: recall={metrics['recall']:.4f}, "
+                            f"MRR={metrics['mrr']:.4f}, nDCG={metrics['ndcg']:.4f}"
+                        )
+                    lines.append("")
+                write_text_atomic(args.markdown_path, "\n".join(lines))
+            return
         from graphify.benchmark import run_benchmark, print_benchmark
 
         graph_path = sys.argv[2] if len(sys.argv) > 2 else _default_graph_path()
@@ -3063,6 +3290,16 @@ def dispatch_command(cmd: str) -> None:
             target = Path(sys.argv[2]).resolve()
             if not target.exists():
                 print(f"error: path not found: {target}", file=sys.stderr)
+                sys.exit(1)
+            if not target.is_dir():
+                # A single file silently produced an empty graph: detect()
+                # walks `target` with os.walk(), which enumerates nothing
+                # when the root isn't a directory (BUGS.md B-001). Reject
+                # up front instead of exiting 0 with a 0-node graph.
+                print(
+                    f"error: extract target must be a directory, got a file: {target}",
+                    file=sys.stderr,
+                )
                 sys.exit(1)
 
         backend: str | None = None
@@ -3525,29 +3762,50 @@ def dispatch_command(cmd: str) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        if needs_llm:
-            if backend is None:
-                reasons = []
-                if semantic_files:
-                    reasons.append(
-                        f"{len(semantic_files)} doc/paper/image file(s) need semantic extraction"
-                    )
-                if dedup_llm:
-                    reasons.append("--dedup-llm was passed")
-                hint = ""
-                if semantic_files:
-                    hint = (" Or pass --code-only to index just the code "
-                            "(local AST, no key) and skip the non-code files.")
+        deferred_semantic_job: dict | None = None
+
+        def _defer_semantic_work(reason: str) -> None:
+            """Persist a provider-neutral hand-off instead of hard-failing."""
+            nonlocal deferred_semantic_job, semantic_files, doc_files, paper_files, image_files
+            nonlocal backend, needs_llm, dedup_llm
+            try:
+                from graphify.semantic_service import prepare_semantic_operation
+
+                _preparation = prepare_semantic_operation(
+                    target,
+                    graph_path=existing_graph_path,
+                    jobs_root=graphify_out / "semantic-jobs",
+                    root=target,
+                    files=semantic_files,
+                    deep=deep_mode,
+                )
+                deferred_semantic_job = {
+                    "operation_id": _preparation.operation_id,
+                    "jobs": str(graphify_out / "semantic-jobs"),
+                    "graph": str(existing_graph_path),
+                }
                 print(
-                    "error: no LLM API key found (" + "; ".join(reasons) + "). "
-                    "Set GEMINI_API_KEY or GOOGLE_API_KEY (gemini), MOONSHOT_API_KEY "
-                    "(kimi), ANTHROPIC_API_KEY (claude), OPENAI_API_KEY (openai), "
-                    "DEEPSEEK_API_KEY (deepseek), or pass --backend. A code-only "
-                    "corpus needs no key." + hint,
+                    f"[graphify extract] semantic extraction deferred ({reason}); "
+                    f"prepared client-neutral job {_preparation.operation_id}"
+                )
+            except Exception as exc:  # noqa: BLE001 - AST-only fallback must remain usable
+                print(
+                    f"[graphify extract] semantic preparation unavailable ({exc}); "
+                    "continuing with local AST only",
                     file=sys.stderr,
                 )
-                sys.exit(1)
-            if backend == "ollama":
+            semantic_files = []
+            doc_files = []
+            paper_files = []
+            image_files = []
+            backend = None
+            needs_llm = False
+            dedup_llm = False
+
+        if needs_llm:
+            if backend is None:
+                _defer_semantic_work("no LLM backend/API key configured")
+            if needs_llm and backend == "ollama":
                 from graphify.llm import _validate_ollama_base_url
                 _oll_url = os.environ.get("OLLAMA_BASE_URL", _BACKENDS["ollama"].get("base_url", ""))
                 try:
@@ -3555,7 +3813,7 @@ def dispatch_command(cmd: str) -> None:
                 except ValueError as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     sys.exit(2)
-            if not _get_backend_api_key(backend):
+            if needs_llm and backend is not None and not _get_backend_api_key(backend):
                 allow_no_key = False
                 if backend == "ollama":
                     from urllib.parse import urlparse
@@ -3589,11 +3847,9 @@ def dispatch_command(cmd: str) -> None:
                         )
                         sys.exit(1)
                 if not allow_no_key:
-                    print(
-                        f"error: backend '{backend}' requires {_format_backend_env_keys(backend)} to be set.",
-                        file=sys.stderr,
+                    _defer_semantic_work(
+                        f"backend '{backend}' has no {_format_backend_env_keys(backend)}"
                     )
-                    sys.exit(1)
 
         # Track whether this run's extraction was incomplete (a whole extractor
         # pass crashed, or some semantic chunks failed). A partial result must not
@@ -4543,8 +4799,23 @@ def dispatch_command(cmd: str) -> None:
             print("error: --out <path> required", file=sys.stderr)
             sys.exit(1)
         empty: dict = {"nodes": [], "edges": [], "hyperedges": []}
-        cached_data = json.loads(cached_path.read_text(encoding="utf-8")) if cached_path and cached_path.exists() else empty
-        new_data = json.loads(new_path.read_text(encoding="utf-8")) if new_path and new_path.exists() else empty
+        from graphify.semantic_cleanup import load_validated_semantic_fragment
+
+        def _load_semantic_input(path: Path | None) -> dict:
+            if path is None or not path.exists():
+                return empty
+            data, errors = load_validated_semantic_fragment(path)
+            if errors or data is None:
+                detail = "; ".join(errors[:3]) if errors else "invalid fragment"
+                raise ValueError(f"invalid semantic input {path}: {detail}")
+            return data
+
+        try:
+            cached_data = _load_semantic_input(cached_path)
+            new_data = _load_semantic_input(new_path)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
         seen_ids2: set[str] = set()
         all_nodes: list[dict] = []
         for n in cached_data.get("nodes", []) + new_data.get("nodes", []):
@@ -4567,7 +4838,7 @@ def dispatch_command(cmd: str) -> None:
         # copy-pasting skill invocations without the leading slash.
         sys.argv.insert(2, sys.argv[1])
         sys.argv[1] = "extract"
-        _reenter_main()
+        dispatch_command("extract")
     else:
         print(f"error: unknown command '{cmd}'", file=sys.stderr)
         print("Run 'graphify --help' for usage.", file=sys.stderr)

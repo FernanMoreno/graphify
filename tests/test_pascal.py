@@ -1,12 +1,9 @@
 """Tests for the Pascal/Delphi extractor."""
 from __future__ import annotations
 from pathlib import Path
+from tests.helpers import labels_list as _labels
 
 FIXTURES = Path(__file__).parent / "fixtures"
-
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
 
 
 def _relations(r):

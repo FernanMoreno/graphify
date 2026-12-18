@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers import labels_list as _labels
 from graphify.mcp_ingest import (
     MCP_CONFIG_FILENAMES,
     extract_mcp_config,
@@ -14,10 +15,6 @@ from graphify.mcp_ingest import (
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
-
-
-def _labels(result):
-    return [n["label"] for n in result["nodes"]]
 
 
 def _node_kinds(result):

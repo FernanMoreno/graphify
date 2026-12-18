@@ -148,3 +148,33 @@ def test_merge_chunks_merges_valid_chunks(tmp_path, monkeypatch):
     assert {n["id"] for n in merged["nodes"]} == {"a", "b"}
     assert merged["input_tokens"] == 17
     assert merged["output_tokens"] == 8
+
+
+def test_merge_semantic_rejects_invalid_input_without_overwriting_output(
+    tmp_path, monkeypatch, capsys
+):
+    cached = tmp_path / "cached.json"
+    new = tmp_path / "new.json"
+    out = tmp_path / "merged.json"
+    _write(cached, [])
+    _write(new, {"nodes": [{"id": "ok"}], "edges": [], "hyperedges": []})
+    out.write_text('{"previous": true}', encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        _run_merge(
+            monkeypatch,
+            [
+                "graphify",
+                "merge-semantic",
+                "--cached",
+                str(cached),
+                "--new",
+                str(new),
+                "--out",
+                str(out),
+            ],
+        )
+
+    assert exc.value.code == 1
+    assert json.loads(out.read_text()) == {"previous": True}
+    assert "invalid semantic input" in capsys.readouterr().err

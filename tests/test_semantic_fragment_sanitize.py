@@ -69,3 +69,16 @@ def test_merge_after_sanitize_does_not_raise_on_source_file_access():
     seen = {n.get("source_file", "") for n in parsed.get("nodes", [])}
     seen |= {e.get("source_file", "") for e in parsed.get("edges", [])}
     assert "d.md" in seen
+
+
+def test_validated_fragment_rejects_invalid_utf8_without_raising(tmp_path):
+    from graphify.semantic_cleanup import load_validated_semantic_fragment
+
+    path = tmp_path / "chunk.json"
+    path.write_bytes(b"\xff")
+
+    fragment, errors = load_validated_semantic_fragment(path)
+
+    assert fragment is None
+    assert errors
+    assert "could not read" in errors[0]

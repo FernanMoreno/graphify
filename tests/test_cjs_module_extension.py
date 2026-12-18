@@ -16,10 +16,7 @@ tests/test_typescript_module_extensions.py.
 from __future__ import annotations
 
 from pathlib import Path
-
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
+from tests.helpers import labels_list as _labels
 
 
 def test_cjs_registered_as_code():

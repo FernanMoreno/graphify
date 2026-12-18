@@ -131,6 +131,9 @@ pip install graphifyy && graphify install
 graphify hook install              # установить Git-хуки
 graphify update ./src              # повторно извлечь файлы кода, без LLM
 graphify watch ./src               # автоматическое обновление графа
+graphify watch ./src --ui                          # раздаёт граф по локальному HTTP с автообновлением браузера
+graphify watch ./src --ui --port 3000               # выбор порта (по умолчанию 8000)
+graphify watch ./src --ui --no-open                 # не открывать браузер автоматически
 ```
 
 ## Что вы получаете

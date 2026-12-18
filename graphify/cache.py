@@ -354,7 +354,7 @@ def _ensure_stat_index(root: Path, cache_root: "Path | None" = None) -> None:
                         _stat_index.setdefault(k, v)
                     else:
                         _stat_index[_stat_key_to_absolute(k, _stat_index_anchor)] = v
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, UnicodeError, RecursionError, OSError):
             _stat_index = {}
     atexit.register(_flush_stat_index)
 
@@ -1006,7 +1006,7 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
     if entry.exists():
         try:
             result = json.loads(entry.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
             # Corrupt entry, not a miss: a truncated write or a bad producer
             # (e.g. unescaped Windows backslashes in source_file) leaves JSON
             # that fails to parse on every future run, so the file is silently

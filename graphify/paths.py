@@ -16,12 +16,15 @@ flow) and every reader honours it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import stat
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
+
+from graphify.graph_limits import enforce_graph_file_size_cap
 
 GRAPHIFY_OUT = os.environ.get("GRAPHIFY_OUT", "graphify-out")
 
@@ -99,6 +102,46 @@ def write_json_atomic(path: "str | Path", obj, *, indent: "int | None" = None, e
     large graphs). ``ensure_ascii`` mirrors ``json.dump`` so callers that emit raw
     UTF-8 (non-ASCII labels/paths) keep byte-for-byte output. See :func:`_atomic_replace`."""
     _atomic_replace(path, lambda f: json.dump(obj, f, indent=indent, ensure_ascii=ensure_ascii))
+
+
+@contextlib.contextmanager
+def file_lock(path: "str | Path"):
+    """Blocking exclusive advisory lock scoped to ``path``.
+
+    Serializes read-check-write critical sections across processes that
+    contend for the same file (e.g. two ``graphify semantic apply`` runs
+    racing on the same ``graph.json`` - BUGS.md B-002, a TOCTOU where both
+    pass a staleness check before either writes, so the second write
+    silently discards the first). Held over the lock file at
+    ``<path's dir>/.<path's name>.lock``, not over ``path`` itself, so an
+    atomic replace of ``path`` (see :func:`_atomic_replace`) never touches
+    the locked handle.
+
+    Uses ``fcntl.flock`` (POSIX), same idiom as
+    ``graphify.watch._rebuild_lock``: released automatically if the holding
+    process dies, so no stale-lock cleanup is needed. No-ops on platforms
+    without ``fcntl`` (Windows) - matching that function's already-accepted
+    tradeoff: best-effort serialization on POSIX, unguarded on Windows.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.parent / f".{p.name}.lock"
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
 
 # Directory segments that, when they appear as a whole path component, mark the
 # whole path as a test location. Matched against path *segments* (not raw
@@ -425,12 +468,84 @@ def load_node_link_graph(path_or_data):
     data = path_or_data
     if not isinstance(data, dict):
         p = Path(data)
-        from graphify.security import check_graph_file_size_cap  # lazy: security imports paths
-        check_graph_file_size_cap(p)
+        enforce_graph_file_size_cap(p)
         data = json.loads(p.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and "links" not in data and "edges" in data:
-        data = dict(data, links=data["edges"])
+    if not isinstance(data, dict):
+        raise ValueError("graph data root must be a JSON object")
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        raise ValueError("graph data must contain a 'nodes' list")
+    if any(not isinstance(node, dict) for node in nodes):
+        raise ValueError("graph data node entries must be objects")
+    for node in nodes:
+        if "id" not in node:
+            raise ValueError("graph data node entries must contain 'id'")
+        try:
+            hash(node["id"])
+        except TypeError as exc:
+            raise ValueError("graph data node ids must be hashable") from exc
+
+    links = data.get("links")
+    if not isinstance(links, list):
+        if isinstance(data.get("edges"), list):
+            links = data["edges"]
+            data = dict(data, links=links)
+        else:
+            raise ValueError("graph data must contain a 'links' list")
+    if any(not isinstance(link, dict) for link in links):
+        raise ValueError("graph data edge entries must be objects")
+    for link in links:
+        if "source" not in link or "target" not in link:
+            raise ValueError("graph data edge entries must contain 'source' and 'target'")
+        try:
+            hash(link["source"])
+            hash(link["target"])
+        except TypeError as exc:
+            raise ValueError("graph data edge endpoints must be hashable") from exc
     try:
         return json_graph.node_link_graph(data, edges="links")
     except TypeError:  # networkx too old for the edges kwarg; default is "links"
-        return json_graph.node_link_graph(data)
+        try:
+            return json_graph.node_link_graph(data)
+        except Exception as exc:
+            raise ValueError("graph data contains invalid node-link values") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("graph data contains invalid node-link values") from exc
+
+
+def normalize_graph_node_ids(graph):
+    """Normalize node-link ids to strings without silently merging nodes.
+
+    Query and MCP contracts expose string ids. Third-party node-link files can
+    legally contain numeric ids, but ``1`` and ``"1"`` are distinct in JSON
+    and would collapse if both were relabelled blindly. Reject that ambiguous
+    graph and update directional hints alongside the node keys.
+    """
+    import networkx as nx
+
+    mapping: dict[object, str] = {}
+    originals: dict[str, object] = {}
+    for node_id in graph.nodes():
+        normalized = str(node_id)
+        if normalized in originals and originals[normalized] != node_id:
+            raise ValueError(
+                f"graph node ids collide after string normalization: {originals[normalized]!r} and {node_id!r}"
+            )
+        originals[normalized] = node_id
+        mapping[node_id] = normalized
+    normalized_graph = (
+        nx.relabel_nodes(graph, mapping)
+        if any(not isinstance(node_id, str) for node_id in graph.nodes())
+        else graph
+    )
+    for _source, _target, data in normalized_graph.edges(data=True):
+        for key in ("_src", "_tgt"):
+            value = data.get(key)
+            try:
+                if value in mapping:
+                    data[key] = mapping[value]
+                elif not isinstance(value, str) and str(value) in originals:
+                    data[key] = str(value)
+            except TypeError:
+                pass
+    return normalized_graph

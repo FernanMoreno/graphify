@@ -1,0 +1,33 @@
+{
+  "protocol": "graphify.retrieval-dataset.v1",
+  "cases": [
+    {
+      "id": "code-extract",
+      "query": "extract",
+      "expected_source_files": ["graphify/extract.py"],
+      "category": "code-symbol",
+      "notes": "Exact symbol/source lookup should favor graph and lexical signals."
+    },
+    {
+      "id": "architecture-build-merge",
+      "query": "build merge graph",
+      "expected_source_files": ["graphify/build.py"],
+      "category": "architecture-call-path",
+      "notes": "Builder and merge-path vocabulary."
+    },
+    {
+      "id": "document-semantic-extraction",
+      "query": "semantic extraction prompt",
+      "expected_source_files": ["graphify/llm.py"],
+      "category": "document-concept",
+      "notes": "Natural-language concept query; embeddings may help only if a client vector is supplied."
+    },
+    {
+      "id": "cross-file-mcp-query",
+      "query": "MCP query service",
+      "expected_source_files": ["graphify/serve.py", "graphify/query_service.py"],
+      "category": "cross-file-document",
+      "notes": "Crosses transport and application/query boundaries."
+    }
+  ]
+}

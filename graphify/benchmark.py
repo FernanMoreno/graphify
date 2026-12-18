@@ -100,7 +100,12 @@ def run_benchmark(
     # Size-cap check + links/edges normalization + node-link parse. A raw
     # --no-cluster graph stores edges under "edges" and used to KeyError
     # here (#2212).
+    # Keep the benchmark's public security policy compatibility hook here;
+    # callers/tests may tune the security wrapper independently of the neutral
+    # graph loader.
+    from graphify.security import check_graph_file_size_cap
     from graphify.paths import load_node_link_graph
+    check_graph_file_size_cap(graph_path)
     G = load_node_link_graph(graph_path)
 
     if corpus_words is None:

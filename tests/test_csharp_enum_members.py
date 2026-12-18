@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 from graphify.extract import extract
+from tests.helpers import labels_list as _labels
 
 
 def _extract(tmp_path, files: dict[str, str]):
@@ -33,10 +34,6 @@ def _extract(tmp_path, files: dict[str, str]):
 
 def _find(r, label):
     return next(n["id"] for n in r["nodes"] if n["label"] == label)
-
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
 
 
 def test_enum_member_becomes_a_node(tmp_path):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import networkx as nx
+import pytest
 from networkx.readwrite import json_graph
 
 import graphify.__main__ as mainmod
@@ -123,3 +124,86 @@ def test_query_cli_rejects_oversized_graph(monkeypatch, tmp_path, capsys):
     err = capsys.readouterr().err
     assert "exceeds" in err
     assert "byte cap" in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["graphify", "path", "one", "two"], "could not load graph"),
+        (["graphify", "explain", "one"], "could not load graph"),
+    ],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"nodes": []},
+        {"nodes": [], "links": {}},
+    ],
+)
+def test_path_and_explain_reject_malformed_graph_without_traceback(
+    monkeypatch, tmp_path, capsys, argv, expected, payload
+):
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(mainmod.sys, "argv", [*argv, "--graph", str(graph_path)])
+
+    with pytest.raises(SystemExit) as exc_info:
+        mainmod.main()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err.lower()
+    assert expected in err
+    assert "traceback" not in err
+
+
+def test_query_cli_auto_reports_local_sidecar_fallback(monkeypatch, tmp_path, capsys):
+    graph_path = _write_graph(tmp_path)
+    retrieval = tmp_path / "retrieval"
+    retrieval.mkdir()
+    (retrieval / "embeddings.manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "query", "extract", "--graph", str(graph_path)],
+    )
+
+    mainmod.main()
+
+    out = capsys.readouterr().out
+    assert "Retrieval strategy: graph+lexical" in out
+    assert "Fallback: embedding retrieval unavailable" in out
+
+
+def test_query_cli_json_is_structured_without_embedding_sidecar(monkeypatch, tmp_path, capsys):
+    """--json must not fall through to the historical text-only query path."""
+    graph_path = _write_graph(tmp_path)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "query", "extract", "--json", "--graph", str(graph_path)],
+    )
+
+    mainmod.main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["strategy"] == "graph+lexical"
+    assert payload["graph_path"] == str(graph_path.resolve())
+
+
+def test_query_cli_accepts_equals_form_for_graph_path(monkeypatch, tmp_path, capsys):
+    graph_path = _write_graph(tmp_path)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(mainmod, "_default_graph_path", lambda: str(tmp_path / "missing.json"))
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "query", "extract", f"--graph={graph_path}"],
+    )
+
+    mainmod.main()
+
+    assert "Graph:" in capsys.readouterr().out

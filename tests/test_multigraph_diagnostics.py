@@ -161,6 +161,17 @@ def test_diagnose_extraction_handles_non_list_nodes_and_edges() -> None:
     assert summary["valid_candidate_edges"] == 0
 
 
+def test_diagnose_extraction_handles_scalar_nodes_without_crashing() -> None:
+    summary = diagnose_extraction(
+        {"nodes": 42, "edges": []},
+        directed=True,
+    )
+
+    assert summary["node_count"] == 0
+    assert summary["raw_edge_count"] == 0
+    assert summary["post_build_error"]
+
+
 def test_diagnose_extraction_bounds_examples() -> None:
     summary = diagnose_extraction(_diagnostic_fixture(), directed=True, max_examples=0)
 

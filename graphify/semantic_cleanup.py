@@ -56,7 +56,7 @@ def validate_semantic_fragment(fragment: object) -> list[str]:
     errors: list[str] = []
     try:
         payload = json.dumps(fragment, ensure_ascii=False).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         return [f"fragment is not JSON-serializable: {exc}"]
 
     if len(payload) > MAX_SEMANTIC_FRAGMENT_BYTES:
@@ -148,7 +148,7 @@ def load_validated_semantic_fragment(path: Path) -> tuple[dict | None, list[str]
         fragment = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         return None, [f"invalid JSON: {exc}"]
-    except OSError as exc:
+    except (OSError, UnicodeError, RecursionError) as exc:
         return None, [f"could not read {path}: {exc}"]
     errors = validate_semantic_fragment(fragment)
     return (None, errors) if errors else (fragment, [])

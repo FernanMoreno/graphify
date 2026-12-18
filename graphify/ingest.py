@@ -210,9 +210,31 @@ Source: {url}
 def _download_binary(url: str, suffix: str, target_dir: Path) -> Path:
     """Download a binary file (PDF, image) directly."""
     filename = _safe_filename(url, suffix)
-    out_path = target_dir / filename
-    out_path.write_bytes(safe_fetch(url))
-    return out_path
+    return _write_unique_file(target_dir, filename, safe_fetch(url), binary=True)
+
+
+def _write_unique_file(
+    target_dir: Path, filename: str, content: str | bytes, *, binary: bool = False
+) -> Path:
+    """Create *filename* without overwriting, including under concurrent writers."""
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    counter = 0
+    while True:
+        candidate = target_dir / (
+            filename if counter == 0 else f"{stem}_{counter}{suffix}"
+        )
+        try:
+            if binary:
+                with candidate.open("xb") as stream:
+                    stream.write(content)  # type: ignore[arg-type]
+            else:
+                with candidate.open("x", encoding="utf-8") as stream:
+                    stream.write(content)  # type: ignore[arg-type]
+        except FileExistsError:
+            counter += 1
+            continue
+        return candidate
 
 
 def ingest(url: str, target_dir: Path, author: str | None = None, contributor: str | None = None) -> Path:
@@ -256,15 +278,7 @@ def ingest(url: str, target_dir: Path, author: str | None = None, contributor: s
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
         raise RuntimeError(f"ingest: failed to fetch {url!r}: {exc}") from exc
 
-    out_path = target_dir / filename
-    # Avoid overwriting - append counter if needed
-    counter = 1
-    while out_path.exists() and counter < 1000:
-        stem = Path(filename).stem
-        out_path = target_dir / f"{stem}_{counter}.md"
-        counter += 1
-
-    out_path.write_text(content, encoding="utf-8")
+    out_path = _write_unique_file(target_dir, filename, content)
     print(f"Saved {url_type}: {out_path.name}")
     return out_path
 
@@ -336,8 +350,22 @@ def save_query_result(
         body_lines += [f"- {n}" for n in source_nodes]
 
     content = "\n".join(frontmatter_lines + body_lines)
-    out_path = memory_dir / filename
-    out_path.write_text(content, encoding="utf-8")
+    stem = Path(filename).stem
+    counter = 0
+    while True:
+        candidate = memory_dir / (
+            filename if counter == 0 else f"{stem}_{counter}.md"
+        )
+        try:
+            # Exclusive creation prevents a concurrent query from selecting the
+            # same collision suffix and overwriting the other answer.
+            with candidate.open("x", encoding="utf-8") as stream:
+                stream.write(content)
+        except FileExistsError:
+            counter += 1
+            continue
+        out_path = candidate
+        break
     return out_path
 
 

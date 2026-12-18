@@ -47,22 +47,46 @@ def _drain_pending(out_dir: Path) -> list[Path]:
 
     Returns an empty list if the file does not exist. Empty/whitespace lines
     are silently skipped so a partial concurrent write that left only a
-    fragment cannot poison the merge.
+    fragment cannot poison the merge. The queue is first atomically renamed
+    aside: a hook that appends after that handoff creates a fresh queue instead
+    of having its change removed by our unlink (#pending-race).
     """
     pending = out_dir / _PENDING_FILENAME
-    if not pending.exists():
-        return []
+    draining = out_dir / f".{_PENDING_FILENAME}.{os.getpid()}.{time.monotonic_ns()}"
+    read_ok = False
     try:
-        raw = pending.read_text(encoding="utf-8")
-    except OSError:
+        os.replace(pending, draining)
+        raw = draining.read_text(encoding="utf-8")
+        read_ok = True
+    except FileNotFoundError:
         return []
-    # Unlink BEFORE returning so a crash between read and process retains the
-    # data in the next caller's view via the lines we are about to return —
-    # i.e. losing the file after reading is fine, losing it before would be a
-    # bug. Use missing_ok to tolerate a racing drain on platforms where
-    # rename/unlink may interleave.
-    with contextlib.suppress(FileNotFoundError):
-        pending.unlink()
+    except (OSError, UnicodeError):
+        # Keep the historical fail-closed behavior for unreadable queues, but
+        # restore the handoff snapshot to the canonical queue. Leaving it under
+        # a private name would make it invisible to every future drain and lose
+        # the pending change set (#pending-read-failure). If a new arrival has
+        # already created ``pending``, append the snapshot after it so neither
+        # batch is overwritten.
+        try:
+            import shutil
+
+            if pending.exists():
+                with draining.open("rb") as source, pending.open("ab") as target:
+                    shutil.copyfileobj(source, target)
+                draining.unlink()
+            else:
+                os.replace(draining, pending)
+        except OSError:
+            # The bytes remain in ``draining`` for manual recovery if the
+            # filesystem refuses the restoration itself.
+            pass
+        return []
+    finally:
+        # The handoff snapshot is no longer needed once it was read. A newly
+        # arrived queue remains at ``pending`` and is intentionally untouched.
+        if read_ok:
+            with contextlib.suppress(FileNotFoundError):
+                draining.unlink()
     seen: set[str] = set()
     out: list[Path] = []
     for line in raw.splitlines():
@@ -1273,6 +1297,102 @@ def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
     return "rendered"
 
 
+def _ast_manifest_files(
+    detected: dict, failed_ast_sources: set[str],
+) -> dict[str, list[str]]:
+    """detected["files"] minus this run's failed AST sources (#2543).
+
+    Only the STAMPED set shrinks; scan_corpus at the save sites stays
+    the raw detect output so #1908 pruning is unaffected.
+    """
+    if not failed_ast_sources:
+        return detected["files"]
+    failed_res = set(failed_ast_sources)
+    for p in failed_ast_sources:
+        try:
+            failed_res.add(str(Path(p).resolve()))
+        except (OSError, RuntimeError):
+            pass
+
+    def _failed(f: str) -> bool:
+        if f in failed_res:
+            return True
+        try:
+            return str(Path(f).resolve()) in failed_res
+        except (OSError, RuntimeError):
+            return False
+
+    return {
+        ftype: [f for f in flist if not _failed(f)]
+        for ftype, flist in detected["files"].items()
+    }
+
+
+def _resolve_community_labels(G, communities: dict, out: Path) -> dict[int, str]:
+    """Resolve community display labels, reusing saved names that are still
+    valid and hub-filling the rest.
+
+    A saved label belongs to a cid, but re-clustering reassigns cids: after a
+    rebuild that adds nodes, cid 30 can cover a completely different community
+    and its old name is then simply wrong. Validate every reused label against
+    the membership signature saved beside the labels — the same guard the
+    cluster-only path applies — and drop any whose community changed so the
+    hub-fill below renames it, deterministically and correct-by-construction.
+    Without this, an incremental `graphify update` launders stale names into
+    labels.json as though they were current (#label-stale).
+    """
+    labels_file = out / ".graphify_labels.json"
+    sig_file = out / (".graphify_labels.json" + ".sig")
+    try:
+        raw = json.loads(labels_file.read_text(encoding="utf-8")) if labels_file.exists() else {}
+        # Skip persisted "Community N" placeholders so the hub-fill below
+        # replaces them instead of perpetuating them on every rebuild (#2073).
+        labels = {
+            int(k): v for k, v in raw.items()
+            if int(k) in communities and v != f"Community {int(k)}"
+        }
+    except Exception:
+        raw = {}
+        labels = {}
+    from graphify.cluster import community_member_sigs
+    cur_sigs = community_member_sigs(communities)
+    saved_sigs: dict[int, str] = {}
+    if sig_file.exists():
+        try:
+            saved_sigs = {
+                int(k): v for k, v in
+                json.loads(sig_file.read_text(encoding="utf-8")).items()
+                if isinstance(v, str)
+            }
+        except Exception:
+            saved_sigs = {}
+    if saved_sigs:
+        # Precise: the signature tells us exactly which communities changed.
+        stale = {cid for cid in labels if saved_sigs.get(cid) != cur_sigs.get(cid)}
+    else:
+        # No sidecar (labels predate it). A differing community COUNT means the
+        # labels describe a different clustering, so no cid's label is trustworthy;
+        # an equal count is the best available "unchanged" signal.
+        stale = set(labels) if len(raw) != len(communities) else set()
+    for cid in stale:
+        del labels[cid]
+    missing = {cid: members for cid, members in communities.items() if cid not in labels}
+    if missing:
+        # Deterministic hub name (highest-degree member) beats a bare "Community N"
+        # placeholder for any community without a saved label.
+        from graphify.cluster import label_communities_by_hub
+        labels.update(label_communities_by_hub(G, missing))
+    if stale:
+        print(
+            f"[graphify watch] community set changed since labeling "
+            f"({len(raw)} saved labels, {len(communities)} communities now; "
+            f"renamed {len(stale)} community(ies) by their hub). "
+            f"Run `graphify label` to refresh names with the LLM.",
+            file=sys.stderr,
+        )
+    return labels
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
@@ -1659,34 +1779,6 @@ def _rebuild_code(
         # recovers. Mirrors the extract CLI's _stamped_manifest_files handling.
         _failed_ast_sources = set(result.get("failed_sources") or [])
 
-        def _ast_manifest_files() -> dict[str, list[str]]:
-            """detected["files"] minus this run's failed AST sources (#2543).
-
-            Only the STAMPED set shrinks; scan_corpus at the save sites stays
-            the raw detect output so #1908 pruning is unaffected.
-            """
-            if not _failed_ast_sources:
-                return detected["files"]
-            failed_res = set(_failed_ast_sources)
-            for p in _failed_ast_sources:
-                try:
-                    failed_res.add(str(Path(p).resolve()))
-                except (OSError, RuntimeError):
-                    pass
-
-            def _failed(f: str) -> bool:
-                if f in failed_res:
-                    return True
-                try:
-                    return str(Path(f).resolve()) in failed_res
-                except (OSError, RuntimeError):
-                    return False
-
-            return {
-                ftype: [f for f in flist if not _failed(f)]
-                for ftype, flist in detected["files"].items()
-            }
-
         # Preserve semantic nodes/edges from a previous full run.
         # AST-only rebuild replaces nodes for changed files; everything else is kept.
         # Filter by node ID membership in the new AST output, not by file_type —
@@ -1809,7 +1901,7 @@ def _rebuild_code(
                 # Failed AST sources are dropped from the stamped set and
                 # their prior hashes blanked (#2543).
                 save_manifest(
-                    _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
+                    _ast_manifest_files(detected, _failed_ast_sources), manifest_path=str(out / "manifest.json"),
                     kind="ast", root=watch_root,
                     scan_corpus={f for _fl in detected["files"].values() for f in _fl},
                     clear_ast=_failed_ast_sources or None,
@@ -1858,7 +1950,7 @@ def _rebuild_code(
                     # Full-scan save: prune excluded-but-alive rows (#1908);
                     # leave failed AST sources unstamped (#2543).
                     save_manifest(
-                        _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
+                        _ast_manifest_files(detected, _failed_ast_sources), manifest_path=str(out / "manifest.json"),
                         kind="ast", root=watch_root,
                         scan_corpus={f for _fl in detected["files"].values() for f in _fl},
                         clear_ast=_failed_ast_sources or None,
@@ -1890,63 +1982,7 @@ def _rebuild_code(
         cohesion = score_all(G, communities)
         gods = god_nodes(G)
         surprises = surprising_connections(G, communities)
-        labels_file = out / ".graphify_labels.json"
-        sig_file = out / (".graphify_labels.json" + ".sig")
-        try:
-            raw = json.loads(labels_file.read_text(encoding="utf-8")) if labels_file.exists() else {}
-            # Skip persisted "Community N" placeholders so the hub-fill below
-            # replaces them instead of perpetuating them on every rebuild (#2073).
-            labels = {
-                int(k): v for k, v in raw.items()
-                if int(k) in communities and v != f"Community {int(k)}"
-            }
-        except Exception:
-            raw = {}
-            labels = {}
-        # A saved label belongs to a cid, but re-clustering reassigns cids: after a
-        # rebuild that adds nodes, cid 30 can cover a completely different community
-        # and its old name is then simply wrong. Validate every reused label against
-        # the membership signature saved beside the labels — the same guard the
-        # cluster-only path applies — and drop any whose community changed so the
-        # hub-fill below renames it, deterministically and correct-by-construction.
-        # Without this, an incremental `graphify update` launders stale names into
-        # labels.json as though they were current (#label-stale).
-        from graphify.cluster import community_member_sigs
-        cur_sigs = community_member_sigs(communities)
-        saved_sigs: dict[int, str] = {}
-        if sig_file.exists():
-            try:
-                saved_sigs = {
-                    int(k): v for k, v in
-                    json.loads(sig_file.read_text(encoding="utf-8")).items()
-                    if isinstance(v, str)
-                }
-            except Exception:
-                saved_sigs = {}
-        if saved_sigs:
-            # Precise: the signature tells us exactly which communities changed.
-            stale = {cid for cid in labels if saved_sigs.get(cid) != cur_sigs.get(cid)}
-        else:
-            # No sidecar (labels predate it). A differing community COUNT means the
-            # labels describe a different clustering, so no cid's label is trustworthy;
-            # an equal count is the best available "unchanged" signal.
-            stale = set(labels) if len(raw) != len(communities) else set()
-        for cid in stale:
-            del labels[cid]
-        missing = {cid: members for cid, members in communities.items() if cid not in labels}
-        if missing:
-            # Deterministic hub name (highest-degree member) beats a bare "Community N"
-            # placeholder for any community without a saved label.
-            from graphify.cluster import label_communities_by_hub
-            labels.update(label_communities_by_hub(G, missing))
-        if stale:
-            print(
-                f"[graphify watch] community set changed since labeling "
-                f"({len(raw)} saved labels, {len(communities)} communities now; "
-                f"renamed {len(stale)} community(ies) by their hub). "
-                f"Run `graphify label` to refresh names with the LLM.",
-                file=sys.stderr,
-            )
+        labels = _resolve_community_labels(G, communities, out)
         questions = suggest_questions(G, communities, labels)
         from graphify.report import load_learning_for_report as _llfr
         report = generate(G, communities, cohesion, labels, gods, surprises, detection,
@@ -1961,59 +1997,75 @@ def _rebuild_code(
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
         same_graph = False
         same_report = False
-        if existing_graph.exists():
-            try:
-                check_graph_file_size_cap(existing_graph)
-                existing_payload = json.loads(existing_graph.read_text(encoding="utf-8"))
-            except Exception as exc:
-                # A load failure is NOT "graph changed" (#2251): refuse to
-                # overwrite a graph we merely failed to read. Normally
-                # unreachable — the reconcile load above already failed
-                # closed — but a race rewriting the file can land here.
+        # The compare-then-commit span below (read existing_graph, decide
+        # no_change, then graph_tmp.replace(existing_graph)) is the same
+        # read-check-write shape as BUGS.md B-002. _rebuild_lock above only
+        # excludes other watch rebuilds of THIS repo; it does not exclude a
+        # concurrent SemanticJobStore.apply() or export.to_json() writing the
+        # SAME graph.json through a different lock file. Reuse the shared
+        # graph.json-scoped lock so this commit is serialized against those
+        # too, not just against other watch rebuilds.
+        from graphify.paths import file_lock
+
+        with file_lock(existing_graph):
+            if existing_graph.exists():
+                try:
+                    check_graph_file_size_cap(existing_graph)
+                    existing_payload = json.loads(existing_graph.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    # A load failure is NOT "graph changed" (#2251): refuse to
+                    # overwrite a graph we merely failed to read. Normally
+                    # unreachable — the reconcile load above already failed
+                    # closed — but a race rewriting the file can land here.
+                    graph_tmp.unlink(missing_ok=True)
+                    print(
+                        f"error: Cannot read {existing_graph}: {exc}. "
+                        "Refusing to overwrite; delete the file and run a "
+                        "full rebuild.",
+                        file=sys.stderr,
+                    )
+                    return False
+                try:
+                    same_graph = (
+                        json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
+                        == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
+                    )
+                except Exception:
+                    same_graph = False
+            if report_path.exists():
+                old_report = report_path.read_text(encoding="utf-8")
+                same_report = _report_for_compare(old_report) == _report_for_compare(report)
+            no_change = same_graph and same_report
+            if no_change:
                 graph_tmp.unlink(missing_ok=True)
-                print(
-                    f"error: Cannot read {existing_graph}: {exc}. "
-                    "Refusing to overwrite; delete the file and run a "
-                    "full rebuild.",
-                    file=sys.stderr,
-                )
-                return False
-            try:
-                same_graph = (
-                    json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
-                    == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                )
-            except Exception:
-                same_graph = False
-        if report_path.exists():
-            old_report = report_path.read_text(encoding="utf-8")
-            same_report = _report_for_compare(old_report) == _report_for_compare(report)
-        no_change = same_graph and same_report
-        if no_change:
-            graph_tmp.unlink(missing_ok=True)
-            print("[graphify watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")
-        else:
-            if not _check_shrink(
-                force, existing_graph_data, candidate_graph_data,
-                tmp=graph_tmp,
-                had_explicit_deletions=bool(deleted_paths),
-                rebuilt_sources=rebuilt_sources,
-                failed_sources=failed_sources,
-            ):
-                return False
-            from graphify.exporters.html import _HTML_STALE_MARKER
-            # Mark before graph.json advances so an interruption cannot leave a
-            # previous visualization looking current to the fast path.
-            (out / _HTML_STALE_MARKER).touch()
-            from graphify.export import backup_if_protected as _backup
-            _backup(out)
-            graph_tmp.replace(existing_graph)
+                print("[graphify watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")
+            else:
+                if not _check_shrink(
+                    force, existing_graph_data, candidate_graph_data,
+                    tmp=graph_tmp,
+                    had_explicit_deletions=bool(deleted_paths),
+                    rebuilt_sources=rebuilt_sources,
+                    failed_sources=failed_sources,
+                ):
+                    return False
+                from graphify.exporters.html import _HTML_STALE_MARKER
+                # Mark before graph.json advances so an interruption cannot leave a
+                # previous visualization looking current to the fast path.
+                (out / _HTML_STALE_MARKER).touch()
+                from graphify.export import backup_if_protected as _backup
+                _backup(out)
+                graph_tmp.replace(existing_graph)
+        if not no_change:
             report_path.write_text(report, encoding="utf-8")
+            labels_file = out / ".graphify_labels.json"
             labels_file.write_text(labels_json, encoding="utf-8")
             # Keep the membership signatures in step with the labels we just wrote.
             # Skipping this was the other half of the stale-label bug: labels.json
             # advanced every rebuild while the sidecar kept describing an older
             # clustering, so the guard above had nothing accurate to check against.
+            sig_file = out / (".graphify_labels.json" + ".sig")
+            from graphify.cluster import community_member_sigs as _cms
+            cur_sigs = _cms(communities)
             sig_file.write_text(
                 json.dumps({str(k): v for k, v in cur_sigs.items()}), encoding="utf-8")
 
@@ -2024,7 +2076,7 @@ def _rebuild_code(
             # Full-scan save: prune excluded-but-alive rows (#1908);
             # leave failed AST sources unstamped (#2543).
             save_manifest(
-                _ast_manifest_files(), manifest_path=str(out / "manifest.json"),
+                _ast_manifest_files(detected, _failed_ast_sources), manifest_path=str(out / "manifest.json"),
                 kind="ast", root=watch_root,
                 scan_corpus={f for _fl in detected["files"].values() for f in _fl},
                 clear_ast=_failed_ast_sources or None,
@@ -2226,8 +2278,33 @@ def watch(
     if ui:
         try:
             serve_ui(watch_path.resolve() / _GRAPHIFY_OUT, port=ui_port, open_browser=ui_open)
-        except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
+        except (OSError, OverflowError) as exc:
+            # socket.bind() raises OverflowError (not OSError) for a port
+            # outside 0-65535 — --port's value only gets an int() check at
+            # the CLI layer, not a range check, so an out-of-range value
+            # reaches here uncaught otherwise, skipping the observer
+            # cleanup below and crashing with a raw traceback.
+            if isinstance(exc, OverflowError):
+                print(f"[graphify watch] error: invalid --port {ui_port} ({exc})",
+                      file=sys.stderr)
+                observer.stop()
+                observer.join()
+                raise SystemExit(1)
+            # POSIX raises EADDRINUSE (98) for a genuinely-busy port. Windows'
+            # ThreadingHTTPServer sets SO_REUSEADDR, which makes a busy port
+            # raise WSAEACCES (winerror 10013, errno 13) instead of the
+            # expected WSAEADDRINUSE (winerror 10048) — verified against a
+            # real Windows CPython install. WSAEACCES can also mean "no
+            # permission for this port" (e.g. a privileged port without admin
+            # rights), which is indistinguishable from the busy-port case by
+            # error code alone on Windows; treating both as "likely in use"
+            # is still the more actionable message for the --port default
+            # (8000) and any user-chosen port, neither of which is privileged.
+            port_in_use = (
+                exc.errno == errno.EADDRINUSE
+                or getattr(exc, "winerror", None) in (10048, 10013)
+            )
+            if port_in_use:
                 print(f"[graphify watch] error: port {ui_port} is already in use "
                       f"({exc}) - try --port <other>", file=sys.stderr)
             else:

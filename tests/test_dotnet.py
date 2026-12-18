@@ -4,12 +4,9 @@ import shutil
 import tempfile
 import pytest
 from graphify.extract import extract, extract_sln, extract_slnx, extract_csproj, extract_xaml, extract_razor
+from tests.helpers import labels_list as _labels
 
 FIXTURES = Path(__file__).parent / "fixtures"
-
-
-def _labels(r):
-    return [n["label"] for n in r["nodes"]]
 
 
 def _relations(r):

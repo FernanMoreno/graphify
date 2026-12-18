@@ -357,6 +357,16 @@ def test_rebuild_bodies_arm_a_timeout_without_sigalrm(name, body):
     assert len(prefixes) == 1, f"{name} mixes log prefixes {sorted(prefixes)} (#2148)"
 
 
+@pytest.mark.parametrize(
+    "name,body",
+    [("post-commit", _REBUILD_BODY_COMMIT), ("post-checkout", _REBUILD_BODY_CHECKOUT)],
+)
+def test_rebuild_bodies_cancel_timeout_after_rebuild(name, body):
+    """A completed rebuild must not be killed by its stale watchdog."""
+    assert "signal.alarm(0)" in body, f"{name} leaves SIGALRM armed"
+    assert "_watchdog.cancel()" in body, f"{name} leaves Timer armed"
+
+
 def test_detached_launch_targets_graphify_python():
     """The launcher must run via the resolved $GRAPHIFY_PYTHON, not a bare
     `python`, so it uses the same interpreter the detection block selected."""

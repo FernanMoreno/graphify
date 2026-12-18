@@ -30,6 +30,40 @@ def test_to_json_valid_json():
         assert "nodes" in data
         assert "links" in data
 
+def test_to_json_serializes_against_a_held_graph_lock(tmp_path):
+    """Lock-coverage residual risk from BUGS.md B-002: to_json() (extract/
+    update/watch's graph.json writer) must contend on the SAME graph.json-
+    scoped lock SemanticJobStore.apply() uses, not just guard against other
+    to_json() callers — otherwise a concurrent extract/update can still
+    interleave with a semantic apply() and silently clobber its write."""
+    import threading
+    import time
+
+    from graphify.paths import file_lock
+
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+
+    order: list[str] = []
+
+    def _hold_lock():
+        with file_lock(out):
+            order.append("lock-held")
+            time.sleep(0.3)
+            order.append("lock-released")
+
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    time.sleep(0.1)  # let the holder acquire the lock first
+    wrote = to_json(G, communities, str(out), force=True)
+    order.append("to_json-returned")
+    holder.join(timeout=5)
+
+    assert order == ["lock-held", "lock-released", "to_json-returned"], order
+    assert wrote is True
+    assert out.is_file()
+
 def test_to_json_nodes_have_community():
     G = make_graph()
     communities = cluster(G)

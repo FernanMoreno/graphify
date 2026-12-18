@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 from graphify.extract import extract
+from tests.helpers import labels_by_id as _labels
 
 
 def _extract(tmp_path, files: dict[str, str]):
@@ -26,10 +27,6 @@ def _extract(tmp_path, files: dict[str, str]):
     finally:
         os.chdir(old)
     return r
-
-
-def _labels(r):
-    return {n["id"]: n["label"] for n in r["nodes"]}
 
 
 def test_python_Path_does_not_resolve_to_shell_PATH(tmp_path):

@@ -1,6 +1,7 @@
 """Tests for graphify.ingest.save_query_result"""
 from __future__ import annotations
 import re
+from datetime import datetime as real_datetime, timezone
 from pathlib import Path
 import pytest
 from graphify.ingest import save_query_result
@@ -98,3 +99,38 @@ def test_no_outcome_means_no_outcome_section(tmp_path):
 def test_invalid_outcome_rejected(tmp_path):
     with pytest.raises(ValueError):
         save_query_result("q", "a", tmp_path / "memory", outcome="great")
+
+
+def test_same_second_same_question_does_not_overwrite(tmp_path, monkeypatch):
+    import graphify.ingest as ingest_module
+
+    fixed = real_datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    class FrozenDateTime:
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(ingest_module, "datetime", FrozenDateTime)
+    memory = tmp_path / "memory"
+
+    first = save_query_result("same question", "first answer", memory)
+    second = save_query_result("same question", "second answer", memory)
+
+    assert first != second
+    assert first.read_text(encoding="utf-8").find("first answer") >= 0
+    assert second.read_text(encoding="utf-8").find("second answer") >= 0
+
+
+def test_binary_ingest_does_not_overwrite_existing_download(tmp_path, monkeypatch):
+    import graphify.ingest as ingest_module
+
+    monkeypatch.setattr(ingest_module, "validate_url", lambda url: url)
+    monkeypatch.setattr(ingest_module, "safe_fetch", lambda url: b"new download")
+
+    first = ingest_module.ingest("https://example.com/report.pdf", tmp_path)
+    second = ingest_module.ingest("https://example.com/report.pdf", tmp_path)
+
+    assert first != second
+    assert first.read_bytes() == b"new download"
+    assert second.read_bytes() == b"new download"

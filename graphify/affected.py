@@ -8,6 +8,9 @@ import unicodedata
 
 import networkx as nx
 
+from graphify.graph_limits import enforce_graph_file_size_cap
+from graphify.paths import normalize_graph_node_ids
+
 
 DEFAULT_AFFECTED_RELATIONS = (
     "calls",
@@ -294,15 +297,26 @@ def format_affected(
 
 def load_graph(path: Path) -> nx.Graph:
     import json
-    from networkx.readwrite import json_graph
+    from graphify.paths import load_node_link_graph
 
     try:
+        enforce_graph_file_size_cap(path)
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeError, RecursionError, OSError) as exc:
         raise RuntimeError(
             f"Cannot read graph file {path}: {exc}. "
             "Re-run 'graphify extract' to regenerate it."
         ) from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(
+            f"Cannot read graph file {path}: root must be a JSON object. "
+            "Re-run 'graphify extract' to regenerate it."
+        )
+    if not isinstance(raw.get("nodes"), list):
+        raise RuntimeError(
+            f"Cannot read graph file {path}: 'nodes' must be a JSON list. "
+            "Re-run 'graphify extract' to regenerate it."
+        )
     # Force directed so stored caller→callee direction survives the round-trip;
     # mirrors serve.py and __main__.py (#1174).
     raw = {**raw, "directed": True}
@@ -310,9 +324,17 @@ def load_graph(path: Path) -> nx.Graph:
     # networkx's node_link_data default is "links". Without this, an edges-keyed
     # graph.json raises an uncaught KeyError: 'links' here — every other loader
     # (__main__.py) already normalizes this (#738; same class as #1198).
-    if "links" not in raw and "edges" in raw:
+    if not isinstance(raw.get("links"), list) and isinstance(raw.get("edges"), list):
         raw = dict(raw, links=raw["edges"])
+    if not isinstance(raw.get("links"), list):
+        raise RuntimeError(
+            f"Cannot read graph file {path}: 'links' must be a JSON list. "
+            "Re-run 'graphify extract' to regenerate it."
+        )
     try:
-        return json_graph.node_link_graph(raw, edges="links")
-    except TypeError:
-        return json_graph.node_link_graph(raw)
+        return normalize_graph_node_ids(load_node_link_graph(raw))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Cannot read graph file {path}: {exc}. "
+            "Re-run 'graphify extract' to regenerate it."
+        ) from exc
